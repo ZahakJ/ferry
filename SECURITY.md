@@ -75,14 +75,30 @@ allowlist you write yourself.
 (mode 0700): your identity key, contacts and message log. ferry does not
 defend against that; use disk encryption.
 
-### Forward secrecy
+### Forward secrecy and quantum computers
 
-Live sessions use fresh ephemeral keys (X25519 for contact sessions,
-CPace for codes, DTLS for data), so recorded traffic stays private even if
-a long-term key later leaks. Messages left in a mailbox for an offline
-contact are sealed with a key derived from both long-term keys and have no
-forward secrecy: someone who records them and later steals a key could
-read them. ferry delivers live whenever both sides are online.
+Live sessions use fresh ephemeral keys (X25519 and ML-KEM-768 for contact
+sessions, CPace plus ML-KEM-768 for codes, DTLS for data), so recorded
+traffic stays private even if a long-term key later leaks. Contact and
+code sessions combine X25519 with ML-KEM-768, so a recording stays private
+even from a future quantum computer as long as either holds.
+
+Mailbox envelopes to an updated contact are sealed to its X25519 and
+ML-KEM-768 keys with a fresh sender key per envelope, so a later theft of
+the sender's keys does not open them; a theft of the recipient's keys
+does, since a mailbox cannot have recipient forward secrecy. ferry
+delivers live whenever both sides are online.
+
+Contacts running an older ferry get the classical exchange, and ferry
+says so (`ferry contacts`, `ferry check`, the log). Once a contact has been
+seen with post-quantum support, classical sessions and envelopes with it
+are refused.
+
+Still classical: file and pipe data travel over WebRTC DTLS 1.2 (ECDHE),
+so a recording of a transfer is not protected against a future quantum
+computer; CPace and the Ed25519 signatures authenticate classically, which
+matters only to an attacker with a quantum computer at the time of the
+session; and the libp2p Noise transport to the rendezvous.
 
 ### What ferry relies on
 
@@ -90,8 +106,8 @@ read them. ferry delivers live whenever both sides are online.
 |---|---|---|
 | code to key | CPace over ristretto255 | filippo.io/cpace, github.com/gtank/ristretto255 |
 | sealed signaling | ChaCha20-Poly1305, counter nonces, per-direction keys from HKDF-SHA256 | golang.org/x/crypto |
-| contact sessions | ephemeral X25519, Ed25519 signatures over the transcript | Go standard library |
-| mailbox envelopes | XChaCha20-Poly1305, key from static X25519 + HKDF | golang.org/x/crypto |
+| contact sessions | ephemeral X25519 + ML-KEM-768 (HKDF-SHA256 combiner), Ed25519 signatures over the transcript | Go standard library |
+| mailbox envelopes | XChaCha20-Poly1305, key from ML-KEM-768 + ephemeral and static X25519 + HKDF | Go standard library, golang.org/x/crypto |
 | data | WebRTC: DTLS 1.2, SCTP | pion |
 | integrity | BLAKE3 per 256 KiB piece and per file | lukechampine.com/blake3 |
 | rendezvous transport | libp2p Noise | go-libp2p |

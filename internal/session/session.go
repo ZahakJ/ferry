@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,11 +68,29 @@ func (s *Session) Close() error {
 type header struct {
 	V       int    `json:"v"`
 	Purpose string `json:"purpose"`
+	// PQ offers the hybrid post-quantum step; older ferries ignore it.
+	PQ []string `json:"pq,omitempty"`
 }
 
 type headerReply struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// PQ accepts the offered step.
+	PQ string `json:"pq,omitempty"`
+}
+
+// runCode runs the code exchange, with the post-quantum step if both sides
+// agreed to it, and says so on standard error if not: a classical code
+// session is never silent.
+func runCode(st io.ReadWriter, code pair.Code, purpose string, binding []byte, joiner, pq bool) (*pair.Result, error) {
+	if !pq {
+		res, err := pair.Run(st, code, purpose, binding, joiner)
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "ferry: the other side runs an older ferry: this code session uses classical key exchange only, not post-quantum")
+		}
+		return res, err
+	}
+	return pair.RunPQ(st, code, purpose, binding, joiner)
 }
 
 // Purposes a code can be for. Mixing them up gives a helpful error.
@@ -145,10 +165,15 @@ func Offer(ctx context.Context, cfg *Config, purpose string, onCode func(pair.Co
 			st.Close()
 			continue // an honest mix-up costs nothing; no words were tried
 		}
-		reply(st, headerReply{OK: true})
+		pq := slices.Contains(h.PQ, secure.CapHybrid)
+		r := headerReply{OK: true}
+		if pq {
+			r.PQ = secure.CapHybrid
+		}
+		reply(st, r)
 		binding := []byte(st.Conn().RemotePeer().String() + "\x00" + st.Conn().LocalPeer().String())
 		st.SetDeadline(time.Now().Add(30 * time.Second))
-		res, err := pair.Run(st, code, purpose, binding, false)
+		res, err := runCode(st, code, purpose, binding, false, pq)
 		if err != nil {
 			st.Reset()
 			if errors.Is(err, pair.ErrWrongCode) {
@@ -215,7 +240,7 @@ func join(ctx context.Context, node *rv.Node, id peer.ID, purpose string, code p
 		return nil, fmt.Errorf("could not reach the other side through the rendezvous: %w", err)
 	}
 	st.SetDeadline(time.Now().Add(30 * time.Second))
-	b, _ := json.Marshal(header{V: 1, Purpose: purpose})
+	b, _ := json.Marshal(header{V: 1, Purpose: purpose, PQ: []string{secure.CapHybrid}})
 	if err := rv.WriteFrame(st, b); err != nil {
 		st.Reset()
 		return nil, err
@@ -234,7 +259,7 @@ func join(ctx context.Context, node *rv.Node, id peer.ID, purpose string, code p
 		return nil, fmt.Errorf("%w: %s", errPurpose, hr.Error)
 	}
 	binding := []byte(st.Conn().LocalPeer().String() + "\x00" + st.Conn().RemotePeer().String())
-	res, err := pair.Run(st, code, purpose, binding, true)
+	res, err := runCode(st, code, purpose, binding, true, hr.PQ == secure.CapHybrid)
 	if err != nil {
 		st.Reset()
 		return nil, err
@@ -253,6 +278,42 @@ type Endpoint struct {
 	cfg  *Config
 	// OnReject, if set, hears about every peer turned away at the handshake.
 	OnReject func(peer string, why error)
+	// Notice, if set, hears about every session that falls back to the
+	// classical key exchange and every contact newly pinned to the
+	// post-quantum one. Unset, they go to standard error: a fallback is
+	// never silent.
+	Notice func(format string, a ...any)
+}
+
+func (e *Endpoint) notice(format string, a ...any) {
+	if e.Notice != nil {
+		e.Notice(format, a...)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "ferry: "+format+"\n", a...)
+}
+
+// settle records what a finished handshake taught us: a contact seen with
+// the post-quantum exchange for the first time is pinned to it, and a
+// classical session is reported.
+func (e *Endpoint) settle(c keys.Contact, conn *secure.Conn, peerKey keys.Public) keys.Contact {
+	if !conn.PQ {
+		e.notice("session with %s is classical-only (X25519): their ferry predates post-quantum key exchange; update it there", c.Name)
+		return c
+	}
+	if c.PQ() {
+		return c
+	}
+	learned, err := keys.LearnKEM(peerKey)
+	if err != nil {
+		e.notice("could not record %s's post-quantum key: %v", c.Name, err)
+		return c
+	}
+	if learned {
+		e.notice("%s now uses post-quantum key exchange; classical-only sessions and envelopes with it will be refused from now on", c.Name)
+		c.Key.KEM, c.Key.KEMSig, c.PQSince = peerKey.KEM, peerKey.KEMSig, time.Now().UTC()
+	}
+	return c
 }
 
 // Online connects to the rendezvous as id.
@@ -306,17 +367,21 @@ func (e *Endpoint) Dial(ctx context.Context, c keys.Contact) (*Session, error) {
 	}
 	st.SetDeadline(time.Now().Add(30 * time.Second))
 	binding := []byte(st.Conn().LocalPeer().String() + "\x00" + st.Conn().RemotePeer().String())
-	conn, peerKey, err := secure.Handshake(st, e.ID, binding, true, func(k keys.Public) error {
+	conn, peerKey, err := secure.Handshake(st, e.ID, binding, true, func(k keys.Public) (bool, error) {
 		if string(k.Sign) != string(c.Key.Sign) {
-			return fmt.Errorf("%w: the machine answering as %s has a different key than when you paired: refusing", ErrKeyChanged, c.Name)
+			return false, fmt.Errorf("%w: the machine answering as %s has a different key than when you paired: refusing", ErrKeyChanged, c.Name)
 		}
-		return nil
+		return c.PQ(), nil
 	})
 	if err != nil {
 		st.Reset()
+		if errors.Is(err, secure.ErrDowngrade) {
+			e.notice("refused session with %s: %v", c.Name, err)
+		}
 		return nil, err
 	}
 	st.SetDeadline(time.Time{})
+	e.settle(c, conn, peerKey)
 	return &Session{Conn: conn, Peer: peerKey, Dialer: true, cfg: e.cfg, stream: st}, nil
 }
 
@@ -333,16 +398,16 @@ func (e *Endpoint) Listen(ctx context.Context, known func() keys.Contacts, handl
 		st.SetDeadline(time.Now().Add(30 * time.Second))
 		var who keys.Contact
 		binding := []byte(st.Conn().RemotePeer().String() + "\x00" + st.Conn().LocalPeer().String())
-		conn, peerKey, err := secure.Handshake(st, e.ID, binding, false, func(k keys.Public) error {
+		conn, peerKey, err := secure.Handshake(st, e.ID, binding, false, func(k keys.Public) (bool, error) {
 			c, ok := known().ByKey(k.Sign)
 			if !ok {
-				return errors.New("not a contact")
+				return false, errors.New("not a contact")
 			}
 			if c.Key.Peer != st.Conn().RemotePeer().String() {
-				return errors.New("contact key on an unexpected peer ID")
+				return false, errors.New("contact key on an unexpected peer ID")
 			}
 			who = c
-			return nil
+			return c.PQ(), nil
 		})
 		if err != nil {
 			st.Reset()
@@ -352,6 +417,7 @@ func (e *Endpoint) Listen(ctx context.Context, known func() keys.Contacts, handl
 			return
 		}
 		st.SetDeadline(time.Time{})
+		who = e.settle(who, conn, peerKey)
 		handle(&Session{Conn: conn, Peer: peerKey, cfg: e.cfg, stream: st}, who)
 	})
 	return nil

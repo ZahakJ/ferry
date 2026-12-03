@@ -17,7 +17,10 @@ type Record struct {
 	Contact string    `json:"contact"`
 	At      time.Time `json:"at"`  // when this machine logged it
 	Via     string    `json:"via"` // direct | mailbox
-	Msg     *Message  `json:"msg"`
+	// Classical marks a message that travelled under classical-only key
+	// exchange (an older ferry on the other side), not post-quantum.
+	Classical bool     `json:"classical,omitempty"`
+	Msg       *Message `json:"msg"`
 }
 
 // Store is an append-only log of messages, shared safely between

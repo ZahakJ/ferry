@@ -50,21 +50,49 @@ On the libp2p protocol `/ferry/code/1`:
    creator gives up the code on the first failure.
 4. Two words for comparison come from `sha256("ferry sas v1\0" + binding)`.
 
-For pairing, each side then sends `{"key": Public}` where Public is
-`{name, sign (Ed25519), box (X25519), peer (libp2p ID)}`.
+If the joiner's header carries `"pq":["x25519-mlkem768/1"]` and the
+creator's reply echoes `"pq":"x25519-mlkem768/1"`, both append
+`"\0x25519-mlkem768/1"` to the CPace additional data (so hiding the
+agreement from one side makes the code fail like a wrong one) and, after
+confirmation, run one ML-KEM-768 exchange inside the sealed channel: the
+joiner sends a fresh encapsulation key, the creator a ciphertext. The
+channel is then rekeyed with `HKDF(ML-KEM secret ‖ old binding, salt =
+sha256-transcript(old transcript, ek, ct), "ferry code v2 …")`. Without the
+agreement (an older ferry) the session stays classical and ferry says so.
+
+For pairing, each side then sends `{"key": Public, "sig": …}` where Public
+is `{name, sign (Ed25519), box (X25519), peer (libp2p ID), kem (ML-KEM-768
+encapsulation key), kem_sig}`. `sig` covers Public without `kem` and
+`kem_sig` (what an older ferry decodes); `kem_sig` is Ed25519 over
+`"ferry kem key v1\0"` and the length-prefixed sign, box and kem keys,
+binding the ML-KEM key to the identity wherever it travels.
 
 ## Contact sessions
 
 On `/ferry/contact/1`, through the rendezvous relay to the contact's peer
 ID:
 
-1. Both send `{"proto":"ferry/1","key":Public,"eph":X25519 ephemeral}`.
-   The responder checks the key is a contact, and that it arrives from the
-   peer ID recorded at pairing, before anything else.
-2. Both send an Ed25519 signature over
-   `"ferry handshake v1\0" + transcript`, where the transcript hashes a
-   context (both peer IDs) and both sides' long-term and ephemeral keys.
-3. The sealed channel starts, keyed by the ephemeral X25519 secret.
+1. The dialer sends `{"proto":"ferry/1","key":Public,"eph":X25519
+   ephemeral,"caps":["x25519-mlkem768/1"],"kem_ek":fresh ML-KEM-768
+   encapsulation key}`. The responder checks the key is a contact, and
+   that it arrives from the peer ID recorded at pairing, before anything
+   else, then answers with its own hello; if the dialer offered the hybrid
+   exchange it adds `"caps":["x25519-mlkem768/1"],"kem_ct":ciphertext`.
+2. Both send an Ed25519 signature over `"ferry handshake v2\0" +
+   transcript`, where the transcript is the SHA-256 of the length-prefixed
+   context (both peer IDs) and, for each side, proto, caps, name, peer ID,
+   Ed25519, X25519 and ML-KEM keys, kem_sig, ephemeral X25519 key, kem_ek
+   and kem_ct.
+3. The sealed channel starts, keyed by
+   `HKDF-SHA256(ML-KEM secret ‖ X25519 secret, salt = transcript,
+   "ferry secure v2 initiator|responder|binding")`.
+
+An older ferry ignores the new fields and both fall back to the classical
+exchange (`"ferry handshake v1"`, keys from the X25519 secret alone). That
+fallback is refused, before anything is signed, when the peer's hello
+carries a validly signed ML-KEM key or the contact is pinned (its ML-KEM
+key is recorded, from pairing, an earlier session or an envelope); it is
+logged otherwise.
 4. The dialer sends an **intent**, `{"want": …}`, and the other side
    answers `{"ok":true}` or `{"ok":false,"why":"…"}`.
 
@@ -90,8 +118,17 @@ without `sig`. A key id is the first 9 bytes of
 message once per id.
 
 When the contact is offline, the message goes into their rendezvous
-mailbox (`/concord/mailbox/1.0.0`) as an envelope:
-`{"v":1,"k":<sender key id>,"n":<24-byte nonce>,"c":<ciphertext>}`, sealed
+mailbox (`/concord/mailbox/1.0.0`) as an envelope. If the contact's ML-KEM
+key is known it is version 2, laid out byte by byte in
+`internal/msg/seal.go`: `0x02`, sender key id, a fresh ephemeral X25519
+key, an ML-KEM-768 ciphertext, the sender's own ML-KEM key and kem_sig, a
+24-byte nonce and the XChaCha20-Poly1305 ciphertext, with key
+`HKDF(ML-KEM secret ‖ X25519(eph, recipient) ‖ X25519(sender, recipient),
+salt = sha256-transcript(both identities, recipient ML-KEM key, eph, ct),
+"ferry mailbox v2")` and the whole header as additional data. Otherwise it
+is version 1,
+`{"v":1,"k":<sender key id>,"n":<24-byte nonce>,"c":<ciphertext>,"q":{"kem","sig"}}`
+(`q` announces the sender's ML-KEM key; older ferries ignore it), sealed
 with XChaCha20-Poly1305 under
 `HKDF(X25519(sender, recipient), salt = sorted key ids, "ferry mailbox v1")`
 with additional data `"ferry mbox v1\0" + from + "\0" + to`.

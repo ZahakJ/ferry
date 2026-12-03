@@ -1,14 +1,23 @@
 // Package keys holds this machine's long-term identity and the contacts it
 // has paired with.
 //
-// An identity is two keys: Ed25519 for signing messages, X25519 for agreeing
-// a pairwise secret with each contact. Both live in one file, readable only
-// by the owner.
+// An identity is three keys: Ed25519 for signing, X25519 for agreeing a
+// pairwise secret with each contact, and ML-KEM-768 so that secrets sealed
+// to this machine also resist a future quantum computer. All live in one
+// file, readable only by the owner.
+//
+// The ML-KEM encapsulation key is published signed by the Ed25519 key
+// (Public.KEMSig), so wherever ferry learns it — pairing, a live session,
+// a mailbox envelope — it is bound to the identity that holds it. A contact
+// whose ML-KEM key is known is "post-quantum pinned": from then on ferry
+// refuses classical-only sessions and envelopes with it.
 package keys
 
 import (
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -32,6 +41,53 @@ type Public struct {
 	Box  []byte `json:"box"`  // X25519 public key
 	// Peer is the libp2p peer ID this identity answers on at the rendezvous.
 	Peer string `json:"peer,omitempty"`
+	// KEM is the ML-KEM-768 encapsulation key, and KEMSig the Ed25519
+	// signature binding it to Sign and Box. Both are empty for a peer
+	// running a ferry from before post-quantum support.
+	KEM    []byte `json:"kem,omitempty"`
+	KEMSig []byte `json:"kem_sig,omitempty"`
+}
+
+// HasKEM reports whether p carries an ML-KEM key. It does not check the
+// signature; keys from the network must pass VerifyKEM first.
+func (p Public) HasKEM() bool { return len(p.KEM) > 0 }
+
+func kemSigBytes(sign, box, kem []byte) []byte {
+	b := []byte("ferry kem key v1\x00")
+	for _, x := range [][]byte{sign, box, kem} {
+		b = append(b, byte(len(x)>>8), byte(len(x)))
+		b = append(b, x...)
+	}
+	return b
+}
+
+// ErrBadKEM means a peer's ML-KEM key is malformed or not signed by its
+// identity key.
+var ErrBadKEM = errors.New("post-quantum key is not validly signed by its identity")
+
+// VerifyKEM checks that p's ML-KEM key, if any, is well formed and signed
+// by p's Ed25519 key. A Public without one verifies trivially.
+func (p Public) VerifyKEM() error {
+	if len(p.KEM) == 0 && len(p.KEMSig) == 0 {
+		return nil
+	}
+	if len(p.Sign) != ed25519.PublicKeySize || len(p.KEM) != mlkem.EncapsulationKeySize768 {
+		return ErrBadKEM
+	}
+	if _, err := mlkem.NewEncapsulationKey768(p.KEM); err != nil {
+		return ErrBadKEM
+	}
+	if !ed25519.Verify(p.Sign, kemSigBytes(p.Sign, p.Box, p.KEM), p.KEMSig) {
+		return ErrBadKEM
+	}
+	return nil
+}
+
+// Classical returns p without its post-quantum fields: exactly what a
+// ferry from before post-quantum support would see and sign.
+func (p Public) Classical() Public {
+	p.KEM, p.KEMSig = nil, nil
+	return p
 }
 
 // ID is a short, stable fingerprint of a public identity.
@@ -45,19 +101,50 @@ type Identity struct {
 	Name    string             `json:"name"`
 	SignKey ed25519.PrivateKey `json:"sign_key"`
 	BoxKey  []byte             `json:"box_key"`
-	Created time.Time          `json:"created"`
+	// KEMSeed is the 64-byte ML-KEM-768 decapsulation key seed (d ‖ z).
+	KEMSeed []byte    `json:"kem_seed,omitempty"`
+	Created time.Time `json:"created"`
 }
 
 // Public returns the shareable half of the identity.
 func (id *Identity) Public() Public {
 	bk, _ := ecdh.X25519().NewPrivateKey(id.BoxKey)
 	p, _ := rv.PeerID(id.SignKey)
-	return Public{
+	pub := Public{
 		Name: id.Name,
 		Sign: id.SignKey.Public().(ed25519.PublicKey),
 		Box:  bk.PublicKey().Bytes(),
 		Peer: p.String(),
 	}
+	if dk, err := id.KEM(); err == nil {
+		pub.KEM = dk.EncapsulationKey().Bytes()
+		pub.KEMSig = ed25519.Sign(id.SignKey, kemSigBytes(pub.Sign, pub.Box, pub.KEM))
+	}
+	return pub
+}
+
+// KEM returns the ML-KEM-768 decapsulation key.
+func (id *Identity) KEM() (*mlkem.DecapsulationKey768, error) {
+	if len(id.KEMSeed) != mlkem.SeedSize {
+		return nil, errors.New("identity has no post-quantum key")
+	}
+	return mlkem.NewDecapsulationKey768(id.KEMSeed)
+}
+
+// upgradeKEM gives an identity made before post-quantum support its
+// ML-KEM key. The seed is derived from the Ed25519 key, so two processes
+// upgrading the same identity at once agree on it; it is then stored like
+// the other keys. It reports whether anything changed.
+func (id *Identity) upgradeKEM() bool {
+	if len(id.KEMSeed) == mlkem.SeedSize {
+		return false
+	}
+	seed, err := hkdf.Key(sha256.New, id.SignKey.Seed(), nil, "ferry mlkem-768 seed from ed25519 v1", mlkem.SeedSize)
+	if err != nil {
+		panic(err)
+	}
+	id.KEMSeed = seed
+	return true
 }
 
 // Shared returns the X25519 shared secret with a peer.
@@ -83,7 +170,11 @@ func New(name string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{Name: name, SignKey: sk, BoxKey: bk.Bytes(), Created: time.Now().UTC()}, nil
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	return &Identity{Name: name, SignKey: sk, BoxKey: bk.Bytes(), KEMSeed: dk.Bytes(), Created: time.Now().UTC()}, nil
 }
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -142,6 +233,14 @@ func Load() (*Identity, error) {
 	if len(id.SignKey) != ed25519.PrivateKeySize || len(id.BoxKey) != 32 {
 		return nil, fmt.Errorf("%s is damaged: bad key length", identityPath())
 	}
+	if len(id.KEMSeed) != 0 && len(id.KEMSeed) != mlkem.SeedSize {
+		return nil, fmt.Errorf("%s is damaged: bad post-quantum key length", identityPath())
+	}
+	if id.upgradeKEM() {
+		// Stored in the same file, with the same owner-only permissions.
+		// If that fails the derived key is still the same next time.
+		Save(&id)
+	}
 	return &id, nil
 }
 
@@ -173,6 +272,47 @@ type Contact struct {
 	Name   string    `json:"name"` // our local name for them
 	Key    Public    `json:"key"`
 	Paired time.Time `json:"paired"`
+	// PQSince is when ferry first learned this contact's ML-KEM key.
+	// From then on it is pinned: classical-only sessions and envelopes
+	// with it are refused.
+	PQSince time.Time `json:"pq_since,omitzero"`
+}
+
+// PQ reports whether c is pinned to post-quantum key exchange.
+func (c Contact) PQ() bool { return c.Key.HasKEM() }
+
+// ErrKEMChanged means a contact presented an ML-KEM key other than the
+// one already recorded.
+var ErrKEMChanged = errors.New("contact's post-quantum key changed")
+
+// LearnKEM records the ML-KEM key of the contact holding p.Sign, pinning
+// it to post-quantum exchange. It reports whether the contact was newly
+// pinned. p must carry a validly signed key.
+func LearnKEM(p Public) (bool, error) {
+	if !p.HasKEM() {
+		return false, nil
+	}
+	if err := p.VerifyKEM(); err != nil {
+		return false, err
+	}
+	cs, err := LoadContacts()
+	if err != nil {
+		return false, err
+	}
+	c, ok := cs.ByKey(p.Sign)
+	if !ok || string(c.Key.Box) != string(p.Box) {
+		return false, errors.New("not a contact")
+	}
+	if c.Key.HasKEM() {
+		if string(c.Key.KEM) != string(p.KEM) {
+			return false, fmt.Errorf("%w for %s", ErrKEMChanged, c.Name)
+		}
+		return false, nil
+	}
+	c.Key.KEM, c.Key.KEMSig = p.KEM, p.KEMSig
+	c.PQSince = time.Now().UTC()
+	cs[c.Name] = c
+	return true, cs.Save()
 }
 
 // Contacts is the address book, keyed by local name.

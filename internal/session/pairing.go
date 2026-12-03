@@ -4,21 +4,27 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ZahakJ/ferry/internal/keys"
+	"github.com/ZahakJ/ferry/internal/secure"
 )
 
 type introduction struct {
+	// Key carries the ML-KEM key and its self-signature when this side
+	// has one; an older ferry ignores those fields.
 	Key keys.Public `json:"key"`
 	// Sig proves the sender holds Key: it signs this session's binding
 	// and the key itself, so a key copied from someone else cannot be
-	// presented as one's own.
+	// presented as one's own. It covers Key.Classical(), which is what an
+	// older ferry decodes and checks; the ML-KEM key is bound to the same
+	// identity by Key.KEMSig.
 	Sig []byte `json:"sig"`
 }
 
 func introBytes(binding []byte, k keys.Public) []byte {
-	b, _ := json.Marshal(k)
+	b, _ := json.Marshal(k.Classical())
 	return append(append([]byte("ferry introduce v1\x00"), binding...), b...)
 }
 
@@ -43,6 +49,9 @@ func Introduce(s *Session, me *keys.Identity) (keys.Public, error) {
 	if !ed25519.Verify(in.Key.Sign, introBytes(s.Conn.Binding, in.Key), in.Sig) {
 		return keys.Public{}, errors.New("the other side could not prove it holds the key it sent")
 	}
+	if err := in.Key.VerifyKEM(); err != nil {
+		return keys.Public{}, fmt.Errorf("the other side sent a bad post-quantum key: %w", err)
+	}
 	if string(in.Key.Sign) == string(pub.Sign) {
 		return keys.Public{}, errors.New("that is this machine's own code")
 	}
@@ -57,10 +66,21 @@ func Remember(name string, k keys.Public) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c := keys.Contact{Key: k, Paired: time.Now().UTC()}
+	if k.HasKEM() {
+		c.PQSince = c.Paired
+	}
 	if old, ok := cs.ByKey(k.Sign); ok {
+		if old.PQ() && !k.HasKEM() {
+			return "", fmt.Errorf("%w: %s used post-quantum keys before, but this pairing offers none (an older ferry on that machine?). Refusing; if this is intended, run `ferry forget %s` first", secure.ErrDowngrade, old.Name, old.Name)
+		}
+		if old.PQ() && string(old.Key.KEM) == string(k.KEM) {
+			c.PQSince = old.PQSince
+		}
 		delete(cs, old.Name)
 	}
 	n := cs.FreeName(name, k)
-	cs[n] = keys.Contact{Name: n, Key: k, Paired: time.Now().UTC()}
+	c.Name = n
+	cs[n] = c
 	return n, cs.Save()
 }
