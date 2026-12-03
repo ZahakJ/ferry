@@ -53,6 +53,14 @@ type Conn struct {
 	// resists a future quantum computer; false for the classical exchange
 	// kept for older peers.
 	PQ bool
+	// linkSend and linkRecv, when set, seal link data (CapLinkAEAD).
+	linkSend, linkRecv []byte
+}
+
+// LinkKeys returns this side's send and receive keys for sealing link
+// data, if both sides agreed to it in the hybrid handshake.
+func (c *Conn) LinkKeys() (send, recv []byte, ok bool) {
+	return c.linkSend, c.linkRecv, c.linkSend != nil
 }
 
 type cipherState struct {
@@ -156,6 +164,14 @@ func FromPAKE(rw io.ReadWriter, key, transcript []byte, initiator bool) (*Conn, 
 // CapHybrid names the hybrid X25519 + ML-KEM-768 key exchange.
 const CapHybrid = "x25519-mlkem768/1"
 
+// CapLinkAEAD names sealing every data-channel message of a link with
+// AES-256-GCM under keys from the hybrid exchange (see package link). It
+// is only valid together with CapHybrid.
+const CapLinkAEAD = "link-aes256gcm/1"
+
+// offered is what this ferry offers, in order.
+var offered = []string{CapHybrid, CapLinkAEAD}
+
 // hello is the first message of a contact handshake. Proto stays "ferry/1"
 // and the post-quantum fields are optional, so a ferry from before them
 // reads a hello from this one, ignores what it does not know, and the two
@@ -216,7 +232,7 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 		if err != nil {
 			return nil, keys.Public{}, err
 		}
-		mine.Caps, mine.KemEK = []string{CapHybrid}, dk.EncapsulationKey().Bytes()
+		mine.Caps, mine.KemEK = offered, dk.EncapsulationKey().Bytes()
 		if err := exchange(rw, true, mine, &theirs); err != nil {
 			return nil, keys.Public{}, err
 		}
@@ -244,8 +260,13 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 	requirePQ = requirePQ || theirs.Key.HasKEM()
 
 	var ssKEM []byte
-	pq := false
+	pq, link := false, false
 	if initiator {
+		for _, c := range theirs.Caps {
+			if !mine.offers(c) {
+				return nil, theirs.Key, errors.New("peer chose a capability that was not offered")
+			}
+		}
 		switch {
 		case theirs.offers(CapHybrid):
 			if len(theirs.KemCT) != mlkem.CiphertextSize768 || len(theirs.KemEK) != 0 {
@@ -254,7 +275,7 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 			if ssKEM, err = dk.Decapsulate(theirs.KemCT); err != nil {
 				return nil, theirs.Key, err
 			}
-			pq = true
+			pq, link = true, theirs.offers(CapLinkAEAD)
 		case len(theirs.KemCT) != 0 || len(theirs.Caps) != 0:
 			return nil, theirs.Key, errors.New("peer sent a malformed post-quantum reply")
 		}
@@ -270,6 +291,10 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 			var ct []byte
 			ssKEM, ct = ek.Encapsulate()
 			mine.Caps, mine.KemCT = []string{CapHybrid}, ct
+			if theirs.offers(CapLinkAEAD) {
+				mine.Caps = append(mine.Caps, CapLinkAEAD)
+				link = true
+			}
 			pq = true
 		}
 		if !pq && requirePQ {
@@ -320,11 +345,14 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 		c, err := newConn(rw, shared, th, initiator)
 		return c, theirs.Key, err
 	}
-	c, err := newHybridConn(rw, "ferry secure v2", ssKEM, shared, th, initiator)
+	c, err := newHybridConn(rw, "ferry secure v2", ssKEM, shared, th, initiator, link)
 	return c, theirs.Key, err
 }
 
-func newHybridConn(rw io.ReadWriter, label string, ssKEM, classical, transcript []byte, initiator bool) (*Conn, error) {
+// newHybridConn derives every key of a hybrid session from one combiner
+// input, each under its own label: the two signaling keys, the binding,
+// and (with link) the two link keys, which are used nowhere else.
+func newHybridConn(rw io.ReadWriter, label string, ssKEM, classical, transcript []byte, initiator, link bool) (*Conn, error) {
 	ki := hybrid.Derive(transcript, label+" initiator", ssKEM, classical)
 	kr := hybrid.Derive(transcript, label+" responder", ssKEM, classical)
 	if !initiator {
@@ -336,6 +364,14 @@ func newHybridConn(rw io.ReadWriter, label string, ssKEM, classical, transcript 
 	}
 	c.Binding = hybrid.Derive(transcript, label+" binding", ssKEM, classical)
 	c.PQ = true
+	if link {
+		li := hybrid.Derive(transcript, label+" link initiator", ssKEM, classical)
+		lr := hybrid.Derive(transcript, label+" link responder", ssKEM, classical)
+		if !initiator {
+			li, lr = lr, li
+		}
+		c.linkSend, c.linkRecv = li, lr
+	}
 	return c, nil
 }
 
@@ -344,8 +380,10 @@ func newHybridConn(rw io.ReadWriter, label string, ssKEM, classical, transcript 
 // encapsulation key, the responder a ciphertext to it, and the new keys
 // come from the ML-KEM secret and the old session's binding, salted with a
 // hash of the PAKE transcript, the encapsulation key and the ciphertext.
-// The returned Conn replaces c on the same stream.
-func UpgradePQ(c *Conn, transcript []byte, initiator bool) (*Conn, error) {
+// The returned Conn replaces c on the same stream. link turns on link
+// sealing (CapLinkAEAD); both sides must have agreed to it beforehand, in
+// a way bound into transcript.
+func UpgradePQ(c *Conn, transcript []byte, initiator, link bool) (*Conn, error) {
 	var ssKEM, ek, ct []byte
 	if initiator {
 		dk, err := mlkem.GenerateKey768()
@@ -377,7 +415,7 @@ func UpgradePQ(c *Conn, transcript []byte, initiator bool) (*Conn, error) {
 		}
 	}
 	th := hybrid.Transcript([]byte("ferry code transcript v2"), transcript, ek, ct)
-	return newHybridConn(c.rw, "ferry code v2", ssKEM, c.Binding, th, initiator)
+	return newHybridConn(c.rw, "ferry code v2", ssKEM, c.Binding, th, initiator, link)
 }
 
 func transcript(context []byte, ini, rsp hello) []byte {

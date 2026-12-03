@@ -94,11 +94,16 @@ says so (`ferry contacts`, `ferry check`, the log). Once a contact has been
 seen with post-quantum support, classical sessions and envelopes with it
 are refused.
 
-Still classical: file and pipe data travel over WebRTC DTLS 1.2 (ECDHE),
-so a recording of a transfer is not protected against a future quantum
-computer; CPace and the Ed25519 signatures authenticate classically, which
-matters only to an attacker with a quantum computer at the time of the
-session; and the libp2p Noise transport to the rendezvous.
+File and pipe data travel over WebRTC DTLS 1.2, whose ECDHE is classical.
+When both sides agree in the hybrid handshake (`link-aes256gcm/1`), every
+data-channel message is also sealed with AES-256-GCM under keys from that
+handshake, so a recorded transfer is as safe as the handshake. With an
+older peer that layer is off and the session is reported as classical.
+
+Still classical: CPace and the Ed25519 signatures authenticate
+classically, which matters only to an attacker with a quantum computer at
+the time of the session; and the libp2p Noise transport to the
+rendezvous, which carries only sealed signaling and envelopes.
 
 ### What ferry relies on
 
@@ -108,7 +113,7 @@ session; and the libp2p Noise transport to the rendezvous.
 | sealed signaling | ChaCha20-Poly1305, counter nonces, per-direction keys from HKDF-SHA256 | golang.org/x/crypto |
 | contact sessions | ephemeral X25519 + ML-KEM-768 (HKDF-SHA256 combiner), Ed25519 signatures over the transcript | Go standard library |
 | mailbox envelopes | XChaCha20-Poly1305, key from ML-KEM-768 + ephemeral and static X25519 + HKDF | Go standard library, golang.org/x/crypto |
-| data | WebRTC: DTLS 1.2, SCTP | pion |
+| data | WebRTC: DTLS 1.2, SCTP; inside it AES-256-GCM link sealing with keys from the hybrid handshake | pion, Go standard library |
 | integrity | BLAKE3 per 256 KiB piece and per file | lukechampine.com/blake3 |
 | rendezvous transport | libp2p Noise | go-libp2p |
 

@@ -322,3 +322,50 @@ func TestPeerKeyCarriesKEM(t *testing.T) {
 		t.Fatal("peer ML-KEM keys not returned", err)
 	}
 }
+
+// Link sealing is agreed in the signed transcript: both current peers get
+// matching per-direction keys, an older peer gets none, and removing the
+// capability from either hello breaks the handshake.
+func TestLinkCapability(t *testing.T) {
+	o := run(t, func(_ bool, _ int, f []byte) []byte { return f }, open, open)
+	as, ar, ok1 := o.ca.LinkKeys()
+	bs, br, ok2 := o.cb.LinkKeys()
+	if o.ea != nil || o.eb != nil || !ok1 || !ok2 || !bytes.Equal(as, br) || !bytes.Equal(ar, bs) || bytes.Equal(as, ar) {
+		t.Fatal("link keys not agreed", o.ea, o.eb)
+	}
+	for _, k := range [][]byte{as, ar} {
+		if bytes.Equal(k, o.ca.Binding) {
+			t.Fatal("link key reuses the binding")
+		}
+	}
+	dropLink := func(h *hello) {
+		var c []string
+		for _, x := range h.Caps {
+			if x != CapLinkAEAD {
+				c = append(c, x)
+			}
+		}
+		h.Caps = c
+	}
+	for _, side := range []bool{true, false} {
+		o := run(t, func(fromIni bool, n int, f []byte) []byte {
+			if fromIni == side && n == 0 {
+				return editHello(f, dropLink)
+			}
+			return f
+		}, open, open)
+		if !o.failedClosed() {
+			t.Errorf("link capability stripped (from initiator %v): handshake still worked", side)
+		}
+	}
+	a, b := ids(t)
+	x, y := net.Pipe()
+	go oldHandshake(y, b, []byte("ctx"), false, func(oldPublic) error { return nil })
+	c, _, err := Handshake(x, a, []byte("ctx"), true, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := c.LinkKeys(); ok {
+		t.Fatal("link keys with an older peer")
+	}
+}

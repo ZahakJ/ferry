@@ -73,7 +73,9 @@ func runPQ(t *testing.T, pqA, pqB bool) (ra, rb *Result, ea, eb error) {
 	t.Helper()
 	pick := func(pq bool) func(io.ReadWriter, Code, string, []byte, bool) (*Result, error) {
 		if pq {
-			return RunPQ
+			return func(rw io.ReadWriter, c Code, p string, b []byte, j bool) (*Result, error) {
+				return RunPQ(rw, c, p, b, j, true)
+			}
 		}
 		return Run
 	}
@@ -102,6 +104,11 @@ func TestPairingPQ(t *testing.T) {
 	}
 	if !ra.Conn.PQ || !rb.Conn.PQ || ra.SAS != rb.SAS {
 		t.Fatal("post-quantum code session not established")
+	}
+	as, ar, ok1 := ra.Conn.LinkKeys()
+	bs, br, ok2 := rb.Conn.LinkKeys()
+	if !ok1 || !ok2 || string(as) != string(br) || string(ar) != string(bs) || string(as) == string(ar) {
+		t.Fatal("link keys missing or not per direction")
 	}
 	go ra.Conn.Send([]byte("hi"))
 	if m, err := rb.Conn.Recv(); err != nil || string(m) != "hi" {

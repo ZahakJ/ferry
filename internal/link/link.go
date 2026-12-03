@@ -61,6 +61,9 @@ type Link struct {
 	Lanes []*Lane
 	// Path describes how traffic flows: always "direct", as ferry never relays.
 	Path string
+	// Sealed is true when every channel also carries the post-quantum
+	// sealing layer (see seal.go); false with an older or classical peer.
+	Sealed bool
 
 	up        atomic.Bool
 	done      chan struct{}
@@ -112,7 +115,7 @@ func (o *Options) api() (*webrtc.API, error) {
 	var s webrtc.SettingEngine
 	s.DetachDataChannels()
 	s.SetSCTPMaxReceiveBufferSize(sctpRecvBuf)
-	s.SetSCTPMaxMessageSize(MaxMessage)
+	s.SetSCTPMaxMessageSize(MaxMessage + Overhead)
 	s.SetSCTPCwndCAStep(caStep)
 	s.EnableSCTPZeroChecksum(true)
 	s.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
@@ -191,6 +194,15 @@ func Open(ctx context.Context, sig *secure.Conn, initiator bool, o Options) (*Li
 	o.Lanes = max(o.Lanes, min(ls.Lane, 16))
 
 	l := &Link{done: make(chan struct{})}
+	sendKey, recvKey, sealed := sig.LinkKeys()
+	l.Sealed = sealed
+	// wrap puts a channel under the sealing layer when the session agreed to it.
+	wrap := func(rw datachannel.ReadWriteCloser, ch uint32, ordered bool) (datachannel.ReadWriteCloser, error) {
+		if !sealed {
+			return rw, nil
+		}
+		return seal(rw, ch, ordered, sendKey, recvKey)
+	}
 	cfg := webrtc.Configuration{ICEServers: o.ICEServers}
 	type ready struct {
 		lane int
@@ -243,6 +255,9 @@ func Open(ctx context.Context, sig *secure.Conn, initiator bool, o Options) (*Li
 			}
 			dc.OnOpen(func() {
 				rw, err := dc.Detach()
+				if err == nil {
+					rw, err = wrap(rw, 0, true)
+				}
 				if err != nil {
 					report(ready{lane: i, err: err})
 					return
@@ -267,6 +282,9 @@ func Open(ctx context.Context, sig *secure.Conn, initiator bool, o Options) (*Li
 		})
 		dc.OnOpen(func() {
 			rw, err := dc.Detach()
+			if err == nil {
+				rw, err = wrap(rw, uint32(1+i), false)
+			}
 			if err != nil {
 				report(ready{lane: i, err: err})
 				return

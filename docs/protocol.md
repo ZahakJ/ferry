@@ -143,6 +143,17 @@ one. There is no trickle ICE: each description is complete.
 Each lane is one peer connection with a pre-negotiated data channel `data`
 (id 1, unordered, reliable). Lane 0 also has `ctl` (id 0, ordered).
 
+If the session agreed to `link-aes256gcm/1` (contact handshake caps, or
+the code header's `link` field), every message on every channel is a
+frame `seq (8, big endian) ‖ AES-256-GCM(message) ‖ tag (16)`, with nonce
+`channel (4: 0 for ctl, 1+i for lane i) ‖ seq` and associated data
+`"ferry link v1" ‖ channel ‖ seq`, under per-direction keys derived from
+the hybrid combiner with labels `"<prefix> link initiator"` and
+`"<prefix> link responder"` (prefix `ferry secure v2` or `ferry code v2`).
+On `ctl` seq must be exactly the next; on lanes a 65536-frame window
+accepts each seq once. Any failure closes the channel. Details in
+`internal/link/seal.go`.
+
 ## Transfers
 
 Control messages on `ctl` are JSON objects with a `t` field:

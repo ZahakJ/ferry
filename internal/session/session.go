@@ -75,14 +75,15 @@ type header struct {
 type headerReply struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
-	// PQ accepts the offered step.
-	PQ string `json:"pq,omitempty"`
+	// PQ accepts the offered step; Link accepts link sealing with it.
+	PQ   string `json:"pq,omitempty"`
+	Link string `json:"link,omitempty"`
 }
 
 // runCode runs the code exchange, with the post-quantum step if both sides
 // agreed to it, and says so on standard error if not: a classical code
 // session is never silent.
-func runCode(st io.ReadWriter, code pair.Code, purpose string, binding []byte, joiner, pq bool) (*pair.Result, error) {
+func runCode(st io.ReadWriter, code pair.Code, purpose string, binding []byte, joiner, pq, link bool) (*pair.Result, error) {
 	if !pq {
 		res, err := pair.Run(st, code, purpose, binding, joiner)
 		if err == nil {
@@ -90,7 +91,7 @@ func runCode(st io.ReadWriter, code pair.Code, purpose string, binding []byte, j
 		}
 		return res, err
 	}
-	return pair.RunPQ(st, code, purpose, binding, joiner)
+	return pair.RunPQ(st, code, purpose, binding, joiner, link)
 }
 
 // Purposes a code can be for. Mixing them up gives a helpful error.
@@ -166,14 +167,18 @@ func Offer(ctx context.Context, cfg *Config, purpose string, onCode func(pair.Co
 			continue // an honest mix-up costs nothing; no words were tried
 		}
 		pq := slices.Contains(h.PQ, secure.CapHybrid)
+		link := pq && slices.Contains(h.PQ, secure.CapLinkAEAD)
 		r := headerReply{OK: true}
 		if pq {
 			r.PQ = secure.CapHybrid
 		}
+		if link {
+			r.Link = secure.CapLinkAEAD
+		}
 		reply(st, r)
 		binding := []byte(st.Conn().RemotePeer().String() + "\x00" + st.Conn().LocalPeer().String())
 		st.SetDeadline(time.Now().Add(30 * time.Second))
-		res, err := runCode(st, code, purpose, binding, false, pq)
+		res, err := runCode(st, code, purpose, binding, false, pq, link)
 		if err != nil {
 			st.Reset()
 			if errors.Is(err, pair.ErrWrongCode) {
@@ -240,7 +245,7 @@ func join(ctx context.Context, node *rv.Node, id peer.ID, purpose string, code p
 		return nil, fmt.Errorf("could not reach the other side through the rendezvous: %w", err)
 	}
 	st.SetDeadline(time.Now().Add(30 * time.Second))
-	b, _ := json.Marshal(header{V: 1, Purpose: purpose, PQ: []string{secure.CapHybrid}})
+	b, _ := json.Marshal(header{V: 1, Purpose: purpose, PQ: []string{secure.CapHybrid, secure.CapLinkAEAD}})
 	if err := rv.WriteFrame(st, b); err != nil {
 		st.Reset()
 		return nil, err
@@ -259,7 +264,8 @@ func join(ctx context.Context, node *rv.Node, id peer.ID, purpose string, code p
 		return nil, fmt.Errorf("%w: %s", errPurpose, hr.Error)
 	}
 	binding := []byte(st.Conn().LocalPeer().String() + "\x00" + st.Conn().RemotePeer().String())
-	res, err := runCode(st, code, purpose, binding, true, hr.PQ == secure.CapHybrid)
+	pq := hr.PQ == secure.CapHybrid
+	res, err := runCode(st, code, purpose, binding, true, pq, pq && hr.Link == secure.CapLinkAEAD)
 	if err != nil {
 		st.Reset()
 		return nil, err
