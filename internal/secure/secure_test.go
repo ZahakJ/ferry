@@ -1,6 +1,7 @@
 package secure
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"testing"
@@ -8,7 +9,9 @@ import (
 	"github.com/ZahakJ/ferry/internal/keys"
 )
 
-func pair(t *testing.T, accept func(keys.Public) error) (*Conn, *Conn, error, error) {
+func open(keys.Public) (bool, error) { return false, nil }
+
+func pair(t *testing.T, accept func(keys.Public) (bool, error)) (*Conn, *Conn, error, error) {
 	a, _ := keys.New("a")
 	b, _ := keys.New("b")
 	x, y := net.Pipe()
@@ -22,7 +25,7 @@ func pair(t *testing.T, accept func(keys.Public) error) (*Conn, *Conn, error, er
 		}
 		close(done)
 	}()
-	ca, _, ea := Handshake(x, a, []byte("ctx"), true, func(keys.Public) error { return nil })
+	ca, _, ea := Handshake(x, a, []byte("ctx"), true, open)
 	if ea != nil {
 		x.Close()
 	}
@@ -30,11 +33,8 @@ func pair(t *testing.T, accept func(keys.Public) error) (*Conn, *Conn, error, er
 	return ca, cb, ea, eb
 }
 
-func TestHandshake(t *testing.T) {
-	ca, cb, ea, eb := pair(t, func(keys.Public) error { return nil })
-	if ea != nil || eb != nil {
-		t.Fatal(ea, eb)
-	}
+func talk(t *testing.T, ca, cb *Conn) {
+	t.Helper()
 	go func() { ca.Send([]byte("one")); ca.Send([]byte("two")) }()
 	for _, want := range []string{"one", "two"} {
 		m, err := cb.Recv()
@@ -44,9 +44,23 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
+func TestHandshake(t *testing.T) {
+	ca, cb, ea, eb := pair(t, open)
+	if ea != nil || eb != nil {
+		t.Fatal(ea, eb)
+	}
+	if !ca.PQ || !cb.PQ {
+		t.Fatal("two current peers did not use the hybrid exchange")
+	}
+	if !bytes.Equal(ca.Binding, cb.Binding) {
+		t.Fatal("bindings differ")
+	}
+	talk(t, ca, cb)
+}
+
 func TestRejectUnknown(t *testing.T) {
 	no := errors.New("not a contact")
-	_, _, _, eb := pair(t, func(keys.Public) error { return no })
+	_, _, _, eb := pair(t, func(keys.Public) (bool, error) { return false, no })
 	if !errors.Is(eb, no) {
 		t.Fatal(eb)
 	}

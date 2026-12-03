@@ -20,21 +20,21 @@ func TestSealOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := keys.Contacts{"a": {Name: "a", Key: a.Public()}}
-	got, from, err := Open(b, cs, env)
-	if err != nil || got.Text != "review branch x" || from.Name != "a" || got.Type != Request {
-		t.Fatal(got, from, err)
+	o, err := Open(b, cs, env)
+	if err != nil || o.Msg.Text != "review branch x" || o.From.Name != "a" || o.Msg.Type != Request || !o.PQ {
+		t.Fatal(o, err)
 	}
 	// A stranger's envelope, or one for someone else, does not open.
 	c, _ := keys.New("c")
-	if _, _, err := Open(c, keys.Contacts{"a": {Name: "a", Key: a.Public()}}, env); err == nil {
+	if _, err := Open(c, keys.Contacts{"a": {Name: "a", Key: a.Public()}}, env); err == nil {
 		t.Fatal("opened someone else's envelope")
 	}
-	if _, _, err := Open(b, keys.Contacts{}, env); err == nil {
+	if _, err := Open(b, keys.Contacts{}, env); err == nil {
 		t.Fatal("opened envelope from a stranger")
 	}
 	// Tampering breaks it.
 	env[len(env)-5] ^= 1
-	if _, _, err := Open(b, cs, env); err == nil {
+	if _, err := Open(b, cs, env); err == nil {
 		t.Fatal("tampered envelope opened")
 	}
 }

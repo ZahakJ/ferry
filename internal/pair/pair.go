@@ -83,7 +83,32 @@ type Result struct {
 // key so a session cannot be redirected to another purpose or connection.
 // The joiner (the side that typed the code) starts.
 func Run(rw io.ReadWriter, c Code, purpose string, binding []byte, joiner bool) (*Result, error) {
+	return run(rw, c, purpose, binding, joiner, false, false)
+}
+
+// RunPQ is Run for two sides that both agreed, before it, to add the
+// hybrid post-quantum step (secure.CapHybrid). The agreement is mixed into
+// the PAKE's associated data, so if someone in the middle hid it from one
+// side the two keys differ and the code fails like a wrong one. After key
+// confirmation an ephemeral ML-KEM-768 exchange inside the session gives
+// the final keys, so a recording of the session stays secret even from a
+// future quantum computer. (Authentication is still CPace's, which is
+// classical.)
+//
+// link also turns on link sealing (secure.CapLinkAEAD); it is bound into
+// the associated data the same way.
+func RunPQ(rw io.ReadWriter, c Code, purpose string, binding []byte, joiner, link bool) (*Result, error) {
+	return run(rw, c, purpose, binding, joiner, true, link)
+}
+
+func run(rw io.ReadWriter, c Code, purpose string, binding []byte, joiner, pq, link bool) (*Result, error) {
 	ad := append([]byte("ferry pair v1\x00"+purpose+"\x00"), binding...)
+	if pq {
+		ad = append(ad, "\x00"+secure.CapHybrid...)
+		if link {
+			ad = append(ad, "\x00"+secure.CapLinkAEAD...)
+		}
+	}
 	ctx := cpace.NewContextInfo("joiner", "creator", ad)
 	pw := strings.Join(c.Words, " ")
 	var key, transcript []byte
@@ -127,6 +152,11 @@ func Run(rw io.ReadWriter, c Code, purpose string, binding []byte, joiner bool) 
 	// sealed message fails to open on the other side.
 	if err := confirm(conn, joiner); err != nil {
 		return nil, err
+	}
+	if pq {
+		if conn, err = secure.UpgradePQ(conn, th[:], joiner, link); err != nil {
+			return nil, err
+		}
 	}
 	return &Result{Conn: conn, SAS: sas(conn.Binding)}, nil
 }

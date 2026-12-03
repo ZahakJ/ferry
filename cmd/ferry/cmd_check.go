@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/ZahakJ/ferry/internal/msg"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,6 +52,24 @@ func cmdCheck(ctx context.Context, o *out, args []string) error {
 	default:
 		cs, _ := keys.LoadContacts()
 		report("identity", true, fmt.Sprintf("%s (%s), %d contact(s)", id.Name, id.Public().ID(), len(cs)))
+		var classical []string
+		for _, n := range cs.Names() {
+			if !cs[n].PQ() {
+				classical = append(classical, n)
+			}
+		}
+		if w, err := msg.OpenWithheld(keys.Dir()); err == nil {
+			if rs, _ := w.Since(0, "", ""); len(rs) > 0 {
+				last := rs[len(rs)-1]
+				report("withheld", false, fmt.Sprintf("%d authentic message(s) refused by post-quantum policy, kept in %s; latest from %s: %s",
+					len(rs), filepath.Join(keys.Dir(), "withheld.jsonl"), last.Contact, last.Withheld))
+			}
+		}
+		if len(classical) == 0 {
+			report("post-quantum", true, "every contact uses hybrid X25519 + ML-KEM-768 key exchange")
+		} else {
+			report("post-quantum", false, fmt.Sprintf("classical-only until they run an updated ferry: %s", strings.Join(classical, ", ")))
+		}
 	}
 
 	if cfg.Rendezvous == "" {

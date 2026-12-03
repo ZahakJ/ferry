@@ -76,8 +76,11 @@ func cmdPair(ctx context.Context, o *out, args []string) error {
 		ep.Close()
 	}
 	o.say("%s Paired with %s. Both screens should show the same two words: %s", o.green("✓"), o.bold(saved), o.bold(s.SAS))
+	if !peer.HasKEM() {
+		o.say("%s %s runs an older ferry: messages and sessions with it use classical (X25519) key exchange only, not post-quantum, until it is updated.", o.red("!"), saved)
+	}
 	o.say("From now on:  ferry send %s ./file    ferry msg %s \"hello\"", saved, saved)
-	o.event("paired", map[string]any{"name": saved, "id": peer.ID(), "check": s.SAS})
+	o.event("paired", map[string]any{"name": saved, "id": peer.ID(), "check": s.SAS, "pq": peer.HasKEM()})
 	return nil
 }
 
@@ -93,7 +96,7 @@ func cmdContacts(ctx context.Context, o *out, args []string) error {
 	var list []map[string]any
 	for _, n := range cs.Names() {
 		c := cs[n]
-		list = append(list, map[string]any{"name": n, "id": c.Key.ID(), "paired": c.Paired})
+		list = append(list, map[string]any{"name": n, "id": c.Key.ID(), "paired": c.Paired, "pq": c.PQ()})
 	}
 	if o.json {
 		o.event("contacts", map[string]any{"contacts": list})
@@ -105,7 +108,11 @@ func cmdContacts(ctx context.Context, o *out, args []string) error {
 	}
 	for _, n := range cs.Names() {
 		c := cs[n]
-		o.result("%-16s %s  paired %s", n, o.dim(c.Key.ID()), c.Paired.Local().Format("2006-01-02"))
+		kx := "post-quantum"
+		if !c.PQ() {
+			kx = o.red("classical only")
+		}
+		o.result("%-16s %s  paired %s  %s", n, o.dim(c.Key.ID()), c.Paired.Local().Format("2006-01-02"), kx)
 	}
 	return nil
 }
@@ -118,16 +125,19 @@ func cmdForget(ctx context.Context, o *out, args []string) error {
 	if len(args) != 1 {
 		return usagef("usage: ferry forget <contact>")
 	}
-	cs, err := keys.LoadContacts()
-	if err != nil {
-		return err
-	}
-	if _, ok := cs[args[0]]; !ok {
+	errMissing := errors.New("missing")
+	err = keys.UpdateContacts(func(cs keys.Contacts) error {
+		if _, ok := cs[args[0]]; !ok {
+			return errMissing
+		}
+		delete(cs, args[0])
+		return nil
+	})
+	if errors.Is(err, errMissing) {
 		_, err := findContact(args[0])
 		return err
 	}
-	delete(cs, args[0])
-	if err := cs.Save(); err != nil {
+	if err != nil {
 		return err
 	}
 	o.say("Forgot %s. To talk again, pair again.", args[0])
@@ -188,8 +198,7 @@ func cmdConfig(ctx context.Context, o *out, args []string) error {
 				return err
 			}
 		}
-		id.Name = v
-		if err := keys.Save(id); err != nil {
+		if err := keys.UpdateIdentity(func(id *keys.Identity) error { id.Name = v; return nil }); err != nil {
 			return err
 		}
 		o.say("This machine is now called %s. Contacts you pair with from now on will see that name.", v)

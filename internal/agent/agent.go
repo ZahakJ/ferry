@@ -51,8 +51,11 @@ type Status struct {
 	Listening  bool   `json:"listening"`
 	Rendezvous string `json:"rendezvous"`
 	Contacts   int    `json:"contacts"`
-	LastSeq    int64  `json:"last_seq"`
-	Error      string `json:"error,omitempty"`
+	// ClassicalContacts counts contacts not yet pinned to post-quantum
+	// key exchange: sessions and envelopes with them are classical only.
+	ClassicalContacts int    `json:"classical_contacts"`
+	LastSeq           int64  `json:"last_seq"`
+	Error             string `json:"error,omitempty"`
 }
 
 // Contact as listed to callers.
@@ -60,6 +63,8 @@ type Contact struct {
 	Name   string    `json:"name"`
 	ID     string    `json:"id"`
 	Paired time.Time `json:"paired"`
+	// PQ is true once the contact is pinned to post-quantum key exchange.
+	PQ bool `json:"pq"`
 }
 
 // SendRequest is a message to send.
@@ -76,6 +81,8 @@ type SendResult struct {
 	ID  string `json:"id"`
 	Via string `json:"via"` // direct | mailbox
 	Seq int64  `json:"seq"`
+	// PQ is true when the message travelled under post-quantum key exchange.
+	PQ bool `json:"pq"`
 }
 
 // InboxResult is a page of messages and the cursor to continue from.
@@ -145,6 +152,18 @@ func (a *Local) log(format string, args ...any) {
 	}
 }
 
+// warn reports something the user must not miss, such as a classical-only
+// fallback: through the log when there is one, else on standard error.
+func (a *Local) warn(format string, args ...any) {
+	a.mu.Lock()
+	f := a.logf
+	a.mu.Unlock()
+	if f == nil {
+		f = func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ferry: "+format+"\n", args...) }
+	}
+	f(format, args...)
+}
+
 // NewLocal makes an agent for this machine. It goes online lazily.
 func NewLocal(cfg *session.Config) (*Local, error) {
 	id, _, err := keys.LoadOrCreate()
@@ -171,6 +190,7 @@ func (a *Local) online(ctx context.Context) (*session.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	ep.Notice = a.warn
 	a.ep = ep
 	return ep, nil
 }
@@ -265,7 +285,7 @@ func (a *Local) serve(s *session.Session, c keys.Contact) {
 			// sender falls back to the mailbox rather than lose a message.
 			ok := m.Verify(c.Key, a.id.Public()) == nil
 			if ok {
-				added, err := a.store.Add(&msg.Record{Dir: "in", Contact: c.Name, Via: "direct", Msg: &m})
+				added, err := a.store.Add(&msg.Record{Dir: "in", Contact: c.Name, Via: "direct", Classical: !s.Conn.PQ, Msg: &m})
 				ok = err == nil
 				if added {
 					a.notify()
@@ -370,13 +390,35 @@ func (a *Local) drain(ctx context.Context) error {
 	var ids []string
 	got := false
 	for _, e := range envs {
-		m, c, err := msg.Open(a.id, cs, e.Data)
+		o, err := msg.Open(a.id, cs, e.Data)
 		if err == nil {
-			added, serr := a.store.Add(&msg.Record{Dir: "in", Contact: c.Name, Via: "mailbox", Msg: m})
+			added, serr := a.store.Add(&msg.Record{Dir: "in", Contact: o.From.Name, Via: "mailbox", Classical: !o.PQ, Msg: o.Msg})
 			if serr != nil {
 				continue // keep it in the mailbox and try again later
 			}
 			got = got || added
+			if !o.PQ && added {
+				a.warn("mailbox message %s from %s was sealed with classical-only key exchange (X25519), not post-quantum", o.Msg.ID, o.From.Name)
+			}
+			if o.Learn != nil {
+				if learned, lerr := keys.LearnKEM(*o.Learn); lerr != nil {
+					a.warn("could not record %s's post-quantum key: %v", o.From.Name, lerr)
+				} else if learned {
+					a.warn("%s now uses post-quantum key exchange; classical-only sessions and envelopes with it will be refused from now on", o.From.Name)
+					cs = contactsNow()
+				}
+			}
+		} else if o != nil && (errors.Is(err, msg.ErrDowngrade) || errors.Is(err, keys.ErrKEMChanged)) {
+			// Authentic but refused by policy: keep it aside, never destroy it.
+			w, werr := msg.OpenWithheld(keys.Dir())
+			if werr == nil {
+				_, werr = w.Add(&msg.Record{Dir: "in", Contact: o.From.Name, Via: "mailbox", Classical: !o.PQ, Withheld: err.Error(), Msg: o.Msg})
+			}
+			if werr != nil {
+				a.warn("withheld message %s from %s could not be stored, leaving it in the mailbox: %v", o.Msg.ID, o.From.Name, werr)
+				continue
+			}
+			a.warn("WITHHELD mailbox message %s from %s: %v. It is kept in %s; see `ferry check`", o.Msg.ID, o.From.Name, err, filepath.Join(keys.Dir(), "withheld.jsonl"))
 		}
 		// Junk, strangers and stored messages are all removed.
 		ids = append(ids, e.ID)
@@ -395,9 +437,16 @@ func (a *Local) Status(ctx context.Context) (*Status, error) {
 	last, _ := a.store.Last()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	classical := 0
+	for _, c := range cs {
+		if !c.PQ() {
+			classical++
+		}
+	}
 	return &Status{
 		Name: a.id.Name, ID: a.id.Public().ID(), Background: a.background, Online: a.ep != nil,
 		Listening: a.listening, Rendezvous: a.cfg.Rendezvous, Contacts: len(cs), LastSeq: last,
+		ClassicalContacts: classical,
 	}, nil
 }
 
@@ -408,7 +457,7 @@ func (a *Local) Contacts(ctx context.Context) ([]Contact, error) {
 	}
 	out := []Contact{}
 	for _, n := range cs.Names() {
-		out = append(out, Contact{Name: n, ID: cs[n].Key.ID(), Paired: cs[n].Paired})
+		out = append(out, Contact{Name: n, ID: cs[n].Key.ID(), Paired: cs[n].Paired, PQ: cs[n].PQ()})
 	}
 	return out, nil
 }
@@ -446,11 +495,16 @@ func (a *Local) Send(ctx context.Context, req SendRequest) (*SendResult, error) 
 		return nil, err
 	}
 	via := "direct"
-	if err := a.sendDirect(ctx, ep, c, m); err != nil {
+	pq, err := a.sendDirect(ctx, ep, c, m)
+	if err != nil {
 		via = "mailbox"
 		env, err := msg.Seal(a.id, c.Key, m)
 		if err != nil {
 			return nil, err
+		}
+		pq = msg.PQ(c.Key)
+		if !pq {
+			a.warn("message to %s left in its mailbox sealed with classical-only key exchange (X25519): its post-quantum key is not known yet", c.Name)
 		}
 		p, _ := peerOf(c)
 		if err := ep.Node.Deposit(ctx, p, env, 14*24*time.Hour); err != nil {
@@ -460,19 +514,25 @@ func (a *Local) Send(ctx context.Context, req SendRequest) (*SendResult, error) 
 			return nil, fmt.Errorf("%s is offline, and leaving the message in their mailbox failed: %w", c.Name, err)
 		}
 	}
-	r := &msg.Record{Dir: "out", Contact: c.Name, Via: via, Msg: m}
+	r := &msg.Record{Dir: "out", Contact: c.Name, Via: via, Classical: !pq, Msg: m}
 	a.store.Add(r)
-	return &SendResult{ID: m.ID, Via: via, Seq: r.Seq}, nil
+	return &SendResult{ID: m.ID, Via: via, Seq: r.Seq, PQ: pq}, nil
 }
 
-func (a *Local) sendDirect(ctx context.Context, ep *session.Endpoint, c keys.Contact, m *msg.Message) error {
+// sendDirect delivers m over a live session and reports whether it was
+// post-quantum.
+func (a *Local) sendDirect(ctx context.Context, ep *session.Endpoint, c keys.Contact, m *msg.Message) (bool, error) {
 	dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	s, err := ep.Dial(dctx, c)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer s.Close()
+	return s.Conn.PQ, a.deliver(dctx, s, m)
+}
+
+func (a *Local) deliver(dctx context.Context, s *session.Session, m *msg.Message) error {
 	done := make(chan error, 1)
 	go func() {
 		if err := s.Conn.SendJSON(session.Intent{Want: "msg"}); err != nil {

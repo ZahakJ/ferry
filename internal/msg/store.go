@@ -17,7 +17,13 @@ type Record struct {
 	Contact string    `json:"contact"`
 	At      time.Time `json:"at"`  // when this machine logged it
 	Via     string    `json:"via"` // direct | mailbox
-	Msg     *Message  `json:"msg"`
+	// Classical marks a message that travelled under classical-only key
+	// exchange (an older ferry on the other side), not post-quantum.
+	Classical bool `json:"classical,omitempty"`
+	// Withheld says why an authentic message was refused by policy and
+	// kept aside instead of delivered (withheld.jsonl only).
+	Withheld string   `json:"withheld,omitempty"`
+	Msg      *Message `json:"msg"`
 }
 
 // Store is an append-only log of messages, shared safely between
@@ -26,11 +32,17 @@ type Record struct {
 type Store struct{ path string }
 
 // OpenStore opens (or creates) the log in dir.
-func OpenStore(dir string) (*Store, error) {
+func OpenStore(dir string) (*Store, error) { return openStore(dir, "messages.jsonl") }
+
+// OpenWithheld opens the log of authentic messages refused by policy
+// (a downgrade, or a changed post-quantum key), kept for the owner.
+func OpenWithheld(dir string) (*Store, error) { return openStore(dir, "withheld.jsonl") }
+
+func openStore(dir, name string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{path: filepath.Join(dir, "messages.jsonl")}, nil
+	return &Store{path: filepath.Join(dir, name)}, nil
 }
 
 func (s *Store) locked(write bool, f func(*os.File) error) error {
