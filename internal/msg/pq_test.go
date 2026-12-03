@@ -131,8 +131,13 @@ func TestMailboxDowngradeRefused(t *testing.T) {
 	cs := keys.Contacts{"a": {Name: "a", Key: a.Public(), PQSince: pin}}
 
 	env, _ := oldSeal(a, b.Public(), note(t, b.Public(), "stripped"))
-	if _, err := Open(b, cs, env); !errors.Is(err, ErrDowngrade) {
+	o, err := Open(b, cs, env)
+	if !errors.Is(err, ErrDowngrade) {
 		t.Fatalf("classical envelope after the pin: %v", err)
+	}
+	// Refused, but authentic: handed back to be kept aside, not destroyed.
+	if o == nil || o.Msg.Text != "stripped" || o.From.Name != "a" {
+		t.Fatal("refused envelope not returned for keeping")
 	}
 
 	before := note(t, b.Public(), "queued before the upgrade")

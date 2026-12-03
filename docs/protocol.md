@@ -80,7 +80,8 @@ ID:
    exchange it adds `"caps":["x25519-mlkem768/1"],"kem_ct":ciphertext`.
 2. Both send an Ed25519 signature over `"ferry handshake v2\0" +
    transcript`, where the transcript is the SHA-256 of the length-prefixed
-   context (both peer IDs) and, for each side, proto, caps, name, peer ID,
+   context (both peer IDs) and, for each side, proto, caps (a 2-byte
+   count, then each name with a 2-byte length), name, peer ID,
    Ed25519, X25519 and ML-KEM keys, kem_sig, ephemeral X25519 key, kem_ek
    and kem_ct.
 3. The sealed channel starts, keyed by

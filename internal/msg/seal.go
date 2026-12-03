@@ -212,7 +212,10 @@ type Opened struct {
 	Learn *keys.Public
 }
 
-// Open unseals and verifies an envelope from one of our contacts.
+// Open unseals and verifies an envelope from one of our contacts. With
+// ErrDowngrade or keys.ErrKEMChanged the envelope was authentic but is
+// refused by policy; Open then also returns it, so it can be kept aside
+// for the owner rather than destroyed.
 func Open(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, error) {
 	if len(data) > 0 && data[0] == v2 {
 		return openV2(id, contacts, data)
@@ -278,7 +281,8 @@ func openV1(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 		// after the pin is a downgrade.
 		sameKey := ann != nil && string(ann.KEM) == string(from.Key.KEM)
 		if !sameKey && !m.Time().Before(from.PQSince) {
-			return nil, ErrDowngrade
+			// Authentic, so returned for the caller to keep aside.
+			return o, ErrDowngrade
 		}
 		return o, nil
 	}
@@ -342,8 +346,11 @@ func openV2(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 	if err := m.Verify(from.Key, me); err != nil {
 		return nil, err
 	}
-	// The sender's ML-KEM key is authenticated twice: by the AEAD (only
-	// the sender could have made this key) and by its own signature.
+	// The sender's ML-KEM key is bound to its identity by its own Ed25519
+	// signature. The AEAD alone would not do it: someone holding our keys
+	// could compute every DH term and forge the header (key-compromise
+	// impersonation); it is the Ed25519 signatures, on this key and on the
+	// message inside, that stop that.
 	if err := ann.VerifyKEM(); err != nil {
 		return nil, err
 	}
@@ -352,7 +359,8 @@ func openV2(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 	case !from.PQ():
 		o.Learn = &ann
 	case string(from.Key.KEM) != string(ann.KEM):
-		return nil, keys.ErrKEMChanged
+		// Authentic, so returned for the caller to keep aside.
+		return o, keys.ErrKEMChanged
 	}
 	return o, nil
 }

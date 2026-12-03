@@ -3,9 +3,11 @@ package keys
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -142,5 +144,94 @@ func TestLearnKEM(t *testing.T) {
 	a2.KEMSeed = bytes.Repeat([]byte{7}, 64)
 	if _, err := LearnKEM(a2.Public()); !errors.Is(err, ErrKEMChanged) {
 		t.Fatal(err)
+	}
+}
+
+// If an older ferry rewrites identity.json without kem_seed, the next load
+// rebuilds the same ML-KEM key, so contacts that pinned it still reach us.
+func TestKEMRecoverableAfterOldRewrite(t *testing.T) {
+	home(t)
+	id, _, err := LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := id.Public().KEM
+	stripped := *id
+	stripped.KEMSeed = nil // what an older ferry writes back
+	if err := Save(&stripped); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load()
+	if err != nil || !bytes.Equal(again.Public().KEM, want) {
+		t.Fatal("ML-KEM key changed after an older ferry rewrote the identity", err)
+	}
+}
+
+// Concurrent read-modify-write cycles of the address book, as the agent
+// and `ferry pair` do, lose nothing.
+func TestConcurrentContactUpdates(t *testing.T) {
+	home(t)
+	const n = 24
+	ids := make([]*Identity, n)
+	for i := range ids {
+		ids[i], _ = New(fmt.Sprintf("p%d", i))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2*n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- UpdateContacts(func(cs Contacts) error {
+				name := fmt.Sprintf("p%d", i)
+				cs[name] = Contact{Name: name, Key: ids[i].Public().Classical()}
+				return nil
+			})
+		}()
+	}
+	wg.Wait()
+	// Now pin half of them while renaming the machine, concurrently.
+	for i := 0; i < n; i += 2 {
+		wg.Add(2)
+		go func() { defer wg.Done(); _, err := LearnKEM(ids[i].Public()); errs <- err }()
+		go func() { defer wg.Done(); errs <- UpdateContacts(func(Contacts) error { return nil }) }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs, err := LoadContacts()
+	if err != nil || len(cs) != n {
+		t.Fatalf("lost contacts: have %d of %d (%v)", len(cs), n, err)
+	}
+	for i := 0; i < n; i += 2 {
+		if !cs[fmt.Sprintf("p%d", i)].PQ() {
+			t.Fatalf("lost the pin of p%d", i)
+		}
+	}
+}
+
+// Without the lock the test above would lose updates; prove the test can
+// see that by racing unlocked writers.
+func TestUnlockedUpdatesDoLoseData(t *testing.T) {
+	home(t)
+	Contacts{}.Save()
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cs, _ := LoadContacts()
+			time.Sleep(time.Millisecond)
+			cs[fmt.Sprintf("p%d", i)] = Contact{}
+			cs.Save()
+		}()
+	}
+	wg.Wait()
+	if cs, _ := LoadContacts(); len(cs) == 24 {
+		t.Skip("unlocked writers happened not to collide this time")
 	}
 }

@@ -27,7 +27,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -54,13 +53,21 @@ type Conn struct {
 	// kept for older peers.
 	PQ bool
 	// linkSend and linkRecv, when set, seal link data (CapLinkAEAD).
+	linkMu             sync.Mutex
 	linkSend, linkRecv []byte
 }
 
 // LinkKeys returns this side's send and receive keys for sealing link
-// data, if both sides agreed to it in the hybrid handshake.
+// data, if both sides agreed to it in the hybrid handshake. It hands them
+// out once: every link starts its sequence numbers at zero, so a second
+// link under the same keys would reuse AES-GCM nonces. Later calls report
+// ok false.
 func (c *Conn) LinkKeys() (send, recv []byte, ok bool) {
-	return c.linkSend, c.linkRecv, c.linkSend != nil
+	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
+	send, recv, ok = c.linkSend, c.linkRecv, c.linkSend != nil
+	c.linkSend, c.linkRecv = nil, nil
+	return
 }
 
 type cipherState struct {
@@ -444,12 +451,23 @@ func transcriptPQ(context []byte, ini, rsp hello) []byte {
 	parts := [][]byte{[]byte("ferry transcript v2"), context}
 	for _, x := range []hello{ini, rsp} {
 		parts = append(parts,
-			[]byte(x.Proto), []byte(strings.Join(x.Caps, ",")),
+			[]byte(x.Proto), capsBytes(x.Caps),
 			[]byte(x.Key.Name), []byte(x.Key.Peer),
 			x.Key.Sign, x.Key.Box, x.Key.KEM, x.Key.KEMSig,
 			x.Eph, x.KemEK, x.KemCT)
 	}
 	return hybrid.Transcript(parts...)
+}
+
+// capsBytes encodes a capability list unambiguously: a 2-byte count, then
+// each name with a 2-byte length.
+func capsBytes(caps []string) []byte {
+	b := binary.BigEndian.AppendUint16(nil, uint16(len(caps)))
+	for _, c := range caps {
+		b = binary.BigEndian.AppendUint16(b, uint16(len(c)))
+		b = append(b, c...)
+	}
+	return b
 }
 
 func readHello(rw io.ReadWriter, h *hello) error {

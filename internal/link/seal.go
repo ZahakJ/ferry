@@ -24,9 +24,10 @@ package link
 // On the ordered control channel the sequence must be exactly the next
 // one: a dropped, reordered or replayed frame fails, and the link stops.
 // Lanes are unordered by design (pieces carry their own place), so there
-// a sliding window accepts each sequence number once and refuses
-// anything older than the window. A missing piece is caught by the
-// transfer itself: every file's hash travels on the control channel.
+// a sliding window accepts each sequence number once; an authentic frame
+// older than the window is dropped, a replay kills the lane. A missing
+// piece is caught by the transfer itself: every file's hash travels on
+// the control channel.
 
 import (
 	"crypto/aes"
@@ -72,11 +73,14 @@ type sealedRW struct {
 
 	rmu  sync.Mutex
 	recv cipher.AEAD
-	next uint64 // ordered: the next sequence expected
-	top  uint64 // unordered: highest sequence seen + 1 (0: none yet)
-	seen []uint64
-	rbuf []byte
-	dead error
+	// Stale counts authentic lane frames dropped for being older than
+	// the window.
+	Stale uint64
+	next  uint64 // ordered: the next sequence expected
+	top   uint64 // unordered: highest sequence seen + 1 (0: none yet)
+	seen  []uint64
+	rbuf  []byte
+	dead  error
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -145,7 +149,11 @@ func (s *sealedRW) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// ReadDataChannel reads and opens one frame into p.
+// ReadDataChannel reads and opens one frame into p. Frames are
+// authenticated before the sequence check, so only frames the peer really
+// sent can move the window. On a lane, an authentic frame older than the
+// window is dropped (the transfer's own hashes notice anything missing);
+// any other failure kills the channel.
 func (s *sealedRW) ReadDataChannel(p []byte) (int, bool, error) {
 	s.rmu.Lock()
 	defer s.rmu.Unlock()
@@ -155,29 +163,45 @@ func (s *sealedRW) ReadDataChannel(p []byte) (int, bool, error) {
 	if s.rbuf == nil {
 		s.rbuf = make([]byte, MaxMessage+Overhead)
 	}
-	n, _, err := s.rw.ReadDataChannel(s.rbuf)
-	if err != nil {
-		return 0, false, err
+	for {
+		n, _, err := s.rw.ReadDataChannel(s.rbuf)
+		if err != nil {
+			return 0, false, err
+		}
+		if n < Overhead {
+			return s.fail()
+		}
+		f := s.rbuf[:n]
+		seq := binary.BigEndian.Uint64(f)
+		if seq >= maxSeq {
+			return s.fail()
+		}
+		if len(p) < n-Overhead {
+			return 0, false, io.ErrShortBuffer
+		}
+		nonce, ad := s.nonceAD(seq)
+		out, err := s.recv.Open(p[:0], nonce, f[seqLen:], ad)
+		if err != nil {
+			return s.fail()
+		}
+		switch s.check(seq) {
+		case seqOK:
+			s.accept(seq)
+			return len(out), false, nil
+		case seqStale:
+			s.Stale++
+			continue
+		default:
+			return s.fail()
+		}
 	}
-	if n < Overhead {
-		return s.fail()
-	}
-	f := s.rbuf[:n]
-	seq := binary.BigEndian.Uint64(f)
-	if !s.fresh(seq) {
-		return s.fail()
-	}
-	if len(p) < n-Overhead {
-		return 0, false, io.ErrShortBuffer
-	}
-	nonce, ad := s.nonceAD(seq)
-	out, err := s.recv.Open(p[:0], nonce, f[seqLen:], ad)
-	if err != nil {
-		return s.fail()
-	}
-	s.accept(seq)
-	return len(out), false, nil
 }
+
+const (
+	seqOK = iota
+	seqStale
+	seqBad
+)
 
 func (s *sealedRW) fail() (int, bool, error) {
 	s.dead = ErrSealed
@@ -185,21 +209,26 @@ func (s *sealedRW) fail() (int, bool, error) {
 	return 0, false, ErrSealed
 }
 
-// fresh reports whether seq may be accepted, before authentication.
-func (s *sealedRW) fresh(seq uint64) bool {
-	if seq >= maxSeq {
-		return false
-	}
+// check classifies an authenticated seq: next in order (or unseen within
+// the lane window), stale (lane only: older than the window), or bad
+// (out of order on the control channel, or a replay).
+func (s *sealedRW) check(seq uint64) int {
 	if s.ordered {
-		return seq == s.next
+		if seq == s.next {
+			return seqOK
+		}
+		return seqBad
 	}
 	if seq >= s.top {
-		return true
+		return seqOK
 	}
 	if s.top-seq > window-1 {
-		return false
+		return seqStale
 	}
-	return s.seen[(seq/64)%(window/64)]&(1<<(seq%64)) == 0
+	if s.seen[(seq/64)%(window/64)]&(1<<(seq%64)) != 0 {
+		return seqBad
+	}
+	return seqOK
 }
 
 // accept records an authenticated seq.

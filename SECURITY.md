@@ -102,8 +102,35 @@ older peer that layer is off and the session is reported as classical.
 
 Still classical: CPace and the Ed25519 signatures authenticate
 classically, which matters only to an attacker with a quantum computer at
-the time of the session; and the libp2p Noise transport to the
-rendezvous, which carries only sealed signaling and envelopes.
+the time of the session; and the libp2p connection to the rendezvous
+(Noise, X25519), which carries only sealed signaling and envelopes. Someone
+who records that connection and later breaks X25519 learns who talked to
+the rendezvous and when, not what was said.
+
+Limits of the upgrade, stated plainly:
+
+- Until two contacts have pinned each other, the choice of the hybrid
+  exchange is not protected. An active attacker on the path can strip the
+  offer and both sides fall back to the classical exchange, as they would
+  with an older peer. ferry reports such a session as classical, but does
+  not refuse it. The same holds for every code session (`ferry pair`,
+  `ferry send --code`): there is no earlier key to pin, so an active
+  attacker can force them to classical. Pinning is what closes this, and
+  it happens the first time a contact is seen with post-quantum support.
+- The `q` field in classical envelopes and the rule that accepts classical
+  envelopes written before the pin are policy, not cryptography. A
+  classical envelope that announces the pinned key is accepted, so an
+  attacker who can break X25519 and also holds an old signed envelope can
+  replay its announcement. The rendezvous holds envelopes and can delay or
+  withhold the ones that would pin a contact, which delays pinning.
+- Upgrading is one-way per contact pair. An older ferry cannot read v2
+  envelopes and throws them away, and when it rewrites its contacts file
+  it drops the pins. Once a machine has run this ferry, go back to an
+  older one only after forgetting and re-pairing its contacts.
+- Authentic messages that the policy refuses (a classical envelope from a
+  pinned contact, or one under a different post-quantum key) are not
+  delivered and not destroyed: ferry keeps them in `withheld.jsonl` and
+  reports them in `ferry check` and the log.
 
 ### What ferry relies on
 

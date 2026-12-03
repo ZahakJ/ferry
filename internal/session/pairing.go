@@ -62,10 +62,16 @@ func Introduce(s *Session, me *keys.Identity) (keys.Public, error) {
 // it) and returns the name used. Pairing again with the same machine
 // updates its entry.
 func Remember(name string, k keys.Public) (string, error) {
-	cs, err := keys.LoadContacts()
-	if err != nil {
-		return "", err
-	}
+	var n string
+	err := keys.UpdateContacts(func(cs keys.Contacts) error {
+		var err error
+		n, err = remember(cs, name, k)
+		return err
+	})
+	return n, err
+}
+
+func remember(cs keys.Contacts, name string, k keys.Public) (string, error) {
 	c := keys.Contact{Key: k, Paired: time.Now().UTC()}
 	if k.HasKEM() {
 		c.PQSince = c.Paired
@@ -82,5 +88,5 @@ func Remember(name string, k keys.Public) (string, error) {
 	n := cs.FreeName(name, k)
 	c.Name = n
 	cs[n] = c
-	return n, cs.Save()
+	return n, nil
 }

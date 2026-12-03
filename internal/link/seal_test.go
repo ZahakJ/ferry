@@ -176,11 +176,15 @@ func TestSealLaneWindowSlides(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// fs[1] is now more than a window behind: refused.
-	rxw.queue = [][]byte{fs[1]}
-	if _, err := recv(rx); !errors.Is(err, ErrSealed) {
-		t.Fatal("frame older than the window accepted:", err)
+	// fs[1] is now more than a window behind: dropped, not delivered,
+	// and the lane carries on.
+	rxw.queue = [][]byte{fs[1], fs[window]}
+	got, err := recv(rx)
+	if err != nil || rx.Stale != 1 || !bytes.Equal(got, []byte("p")) || len(rxw.queue) != 0 {
+		t.Fatal("stale frame not dropped:", err, rx.Stale)
 	}
+	// A forged frame with a stale sequence number still kills the lane.
+	mustFail(t, "forged stale", rx, rxw, flip(fs[2], len(fs[2])-1))
 	// Within the window, never-seen frames are still accepted once.
 	rx2 := func() *sealedRW { _, _, r, w := ends(t, 1, false); rxw = w; return r }()
 	rxw.queue = [][]byte{fs[window+1], fs[3], fs[3]}

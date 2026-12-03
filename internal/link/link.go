@@ -70,6 +70,11 @@ type Link struct {
 	closeOnce sync.Once
 }
 
+// ErrUnsealed means a post-quantum session has no link keys to seal a
+// link with: the peer did not agree to link sealing, or the session
+// already opened a link. Data is not sent under DTLS alone.
+var ErrUnsealed = errors.New("post-quantum session without link sealing keys (one link per session): refusing to send data under DTLS alone")
+
 // ErrClosed means the link was closed, often because the peer went away.
 var ErrClosed = errors.New("connection closed")
 
@@ -167,6 +172,13 @@ type signal struct {
 // Open builds the link. Both sides call it; the initiator makes offers.
 // sig must not be used by anyone else until Open returns.
 func Open(ctx context.Context, sig *secure.Conn, initiator bool, o Options) (*Link, error) {
+	sendKey, recvKey, sealed := sig.LinkKeys()
+	if sig.PQ && !sealed {
+		// A post-quantum session must not carry data under DTLS alone:
+		// the peer did not agree to sealing, or this session's link keys
+		// were already used by another link.
+		return nil, ErrUnsealed
+	}
 	if o.Lanes < 1 {
 		o.Lanes = 1
 	}
@@ -193,9 +205,7 @@ func Open(ctx context.Context, sig *secure.Conn, initiator bool, o Options) (*Li
 	// A peer may ask for more lanes than we would, but not without bound.
 	o.Lanes = max(o.Lanes, min(ls.Lane, 16))
 
-	l := &Link{done: make(chan struct{})}
-	sendKey, recvKey, sealed := sig.LinkKeys()
-	l.Sealed = sealed
+	l := &Link{done: make(chan struct{}), Sealed: sealed}
 	// wrap puts a channel under the sealing layer when the session agreed to it.
 	wrap := func(rw datachannel.ReadWriteCloser, ch uint32, ordered bool) (datachannel.ReadWriteCloser, error) {
 		if !sealed {

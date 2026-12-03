@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ZahakJ/ferry/internal/rv"
@@ -131,19 +132,27 @@ func (id *Identity) KEM() (*mlkem.DecapsulationKey768, error) {
 	return mlkem.NewDecapsulationKey768(id.KEMSeed)
 }
 
-// upgradeKEM gives an identity made before post-quantum support its
-// ML-KEM key. The seed is derived from the Ed25519 key, so two processes
-// upgrading the same identity at once agree on it; it is then stored like
-// the other keys. It reports whether anything changed.
+// kemSeedFor derives the ML-KEM seed from the Ed25519 seed. Every
+// identity's ML-KEM key comes from it, new or upgraded, so the key can
+// always be rebuilt: if an older ferry rewrites identity.json without
+// kem_seed, the next load derives the very same key, and contacts that
+// pinned it can still reach this machine.
+func kemSeedFor(sk ed25519.PrivateKey) []byte {
+	seed, err := hkdf.Key(sha256.New, sk.Seed(), nil, "ferry mlkem-768 seed from ed25519 v1", mlkem.SeedSize)
+	if err != nil {
+		panic(err)
+	}
+	return seed
+}
+
+// upgradeKEM gives an identity made before post-quantum support (or
+// rewritten by an older ferry) its ML-KEM key. It reports whether
+// anything changed.
 func (id *Identity) upgradeKEM() bool {
 	if len(id.KEMSeed) == mlkem.SeedSize {
 		return false
 	}
-	seed, err := hkdf.Key(sha256.New, id.SignKey.Seed(), nil, "ferry mlkem-768 seed from ed25519 v1", mlkem.SeedSize)
-	if err != nil {
-		panic(err)
-	}
-	id.KEMSeed = seed
+	id.KEMSeed = kemSeedFor(id.SignKey)
 	return true
 }
 
@@ -170,11 +179,7 @@ func New(name string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	dk, err := mlkem.GenerateKey768()
-	if err != nil {
-		return nil, err
-	}
-	return &Identity{Name: name, SignKey: sk, BoxKey: bk.Bytes(), KEMSeed: dk.Bytes(), Created: time.Now().UTC()}, nil
+	return &Identity{Name: name, SignKey: sk, BoxKey: bk.Bytes(), KEMSeed: kemSeedFor(sk), Created: time.Now().UTC()}, nil
 }
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -217,8 +222,29 @@ func contactsPath() string { return filepath.Join(Dir(), "contacts.json") }
 // ErrNoIdentity means ferry has not been set up on this machine yet.
 var ErrNoIdentity = errors.New("no identity yet")
 
-// Load reads the identity, or returns ErrNoIdentity.
-func Load() (*Identity, error) {
+func lockPath() string { return filepath.Join(Dir(), ".lock") }
+
+// withLock runs f holding an exclusive lock on the state directory, so
+// read-modify-write cycles of identity.json and contacts.json from
+// different processes (the background agent, `ferry pair`...) never lose
+// each other's changes. It is not reentrant.
+func withLock(f func() error) error {
+	if err := os.MkdirAll(Dir(), 0o700); err != nil {
+		return err
+	}
+	fh, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer fh.Close()
+	if err := syscall.Flock(int(fh.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(fh.Fd()), syscall.LOCK_UN)
+	return f()
+}
+
+func loadRaw() (*Identity, error) {
 	b, err := os.ReadFile(identityPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNoIdentity
@@ -236,29 +262,76 @@ func Load() (*Identity, error) {
 	if len(id.KEMSeed) != 0 && len(id.KEMSeed) != mlkem.SeedSize {
 		return nil, fmt.Errorf("%s is damaged: bad post-quantum key length", identityPath())
 	}
-	if id.upgradeKEM() {
-		// Stored in the same file, with the same owner-only permissions.
-		// If that fails the derived key is still the same next time.
-		Save(&id)
-	}
 	return &id, nil
+}
+
+// Load reads the identity, or returns ErrNoIdentity. An identity without
+// an ML-KEM key gets its derived one, stored in the same file with the
+// same owner-only permissions.
+func Load() (*Identity, error) {
+	id, err := loadRaw()
+	if err != nil || len(id.KEMSeed) != 0 {
+		return id, err
+	}
+	err = withLock(func() error {
+		cur, err := loadRaw()
+		if err != nil {
+			return err
+		}
+		id = cur
+		if id.upgradeKEM() {
+			return Save(id)
+		}
+		return nil
+	})
+	if err != nil && id != nil {
+		// Could not store it; the derived key is the same next time.
+		id.upgradeKEM()
+		return id, nil
+	}
+	return id, err
 }
 
 // LoadOrCreate reads the identity, making one on first use.
 // created reports whether it was just made.
 func LoadOrCreate() (id *Identity, created bool, err error) {
-	id, err = Load()
-	if !errors.Is(err, ErrNoIdentity) {
-		return id, false, err
-	}
-	id, err = New(DefaultName())
-	if err != nil {
-		return nil, false, err
-	}
-	return id, true, Save(id)
+	err = withLock(func() error {
+		id, err = loadRaw()
+		if errors.Is(err, ErrNoIdentity) {
+			if id, err = New(DefaultName()); err != nil {
+				return err
+			}
+			created = true
+			return Save(id)
+		}
+		if err != nil {
+			return err
+		}
+		if id.upgradeKEM() {
+			Save(id)
+		}
+		return nil
+	})
+	return id, created, err
 }
 
-// Save writes the identity with owner-only permissions.
+// UpdateIdentity changes the stored identity under the state lock.
+func UpdateIdentity(f func(*Identity) error) error {
+	return withLock(func() error {
+		id, err := loadRaw()
+		if err != nil {
+			return err
+		}
+		id.upgradeKEM()
+		if err := f(id); err != nil {
+			return err
+		}
+		return Save(id)
+	})
+}
+
+// Save writes the identity with owner-only permissions. Callers that
+// read, change and write it should use UpdateIdentity.
 func Save(id *Identity) error {
 	b, err := json.MarshalIndent(id, "", "  ")
 	if err != nil {
@@ -295,24 +368,40 @@ func LearnKEM(p Public) (bool, error) {
 	if err := p.VerifyKEM(); err != nil {
 		return false, err
 	}
-	cs, err := LoadContacts()
-	if err != nil {
-		return false, err
-	}
-	c, ok := cs.ByKey(p.Sign)
-	if !ok || string(c.Key.Box) != string(p.Box) {
-		return false, errors.New("not a contact")
-	}
-	if c.Key.HasKEM() {
-		if string(c.Key.KEM) != string(p.KEM) {
-			return false, fmt.Errorf("%w for %s", ErrKEMChanged, c.Name)
+	learned := false
+	err := UpdateContacts(func(cs Contacts) error {
+		c, ok := cs.ByKey(p.Sign)
+		if !ok || string(c.Key.Box) != string(p.Box) {
+			return errors.New("not a contact")
 		}
-		return false, nil
-	}
-	c.Key.KEM, c.Key.KEMSig = p.KEM, p.KEMSig
-	c.PQSince = time.Now().UTC()
-	cs[c.Name] = c
-	return true, cs.Save()
+		if c.Key.HasKEM() {
+			if string(c.Key.KEM) != string(p.KEM) {
+				return fmt.Errorf("%w for %s", ErrKEMChanged, c.Name)
+			}
+			return nil
+		}
+		c.Key.KEM, c.Key.KEMSig = p.KEM, p.KEMSig
+		c.PQSince = time.Now().UTC()
+		cs[c.Name] = c
+		learned = true
+		return nil
+	})
+	return learned, err
+}
+
+// UpdateContacts reads the address book, lets f change it, and writes it
+// back, all under the state lock.
+func UpdateContacts(f func(Contacts) error) error {
+	return withLock(func() error {
+		cs, err := LoadContacts()
+		if err != nil {
+			return err
+		}
+		if err := f(cs); err != nil {
+			return err
+		}
+		return cs.Save()
+	})
 }
 
 // Contacts is the address book, keyed by local name.
@@ -334,7 +423,8 @@ func LoadContacts() (Contacts, error) {
 	return c, nil
 }
 
-// Save writes the address book.
+// Save writes the address book. Callers that read, change and write it
+// should use UpdateContacts.
 func (c Contacts) Save() error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {

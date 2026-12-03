@@ -308,6 +308,9 @@ func (e *Endpoint) settle(c keys.Contact, conn *secure.Conn, peerKey keys.Public
 		return c
 	}
 	if c.PQ() {
+		if string(c.Key.KEM) != string(peerKey.KEM) {
+			e.notice("WARNING: %s presents a post-quantum key different from the one pinned for it. Mailbox envelopes sealed to the pinned key cannot be read there, and its envelopes under the new key are withheld. If that machine's ferry state was rebuilt, run `ferry forget %s` and pair again; otherwise treat it as suspicious", c.Name, c.Name)
+		}
 		return c
 	}
 	learned, err := keys.LearnKEM(peerKey)

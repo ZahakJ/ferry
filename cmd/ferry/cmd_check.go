@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/ZahakJ/ferry/internal/msg"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -54,6 +56,13 @@ func cmdCheck(ctx context.Context, o *out, args []string) error {
 		for _, n := range cs.Names() {
 			if !cs[n].PQ() {
 				classical = append(classical, n)
+			}
+		}
+		if w, err := msg.OpenWithheld(keys.Dir()); err == nil {
+			if rs, _ := w.Since(0, "", ""); len(rs) > 0 {
+				last := rs[len(rs)-1]
+				report("withheld", false, fmt.Sprintf("%d authentic message(s) refused by post-quantum policy, kept in %s; latest from %s: %s",
+					len(rs), filepath.Join(keys.Dir(), "withheld.jsonl"), last.Contact, last.Withheld))
 			}
 		}
 		if len(classical) == 0 {

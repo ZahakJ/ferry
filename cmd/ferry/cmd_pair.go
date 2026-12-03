@@ -125,16 +125,19 @@ func cmdForget(ctx context.Context, o *out, args []string) error {
 	if len(args) != 1 {
 		return usagef("usage: ferry forget <contact>")
 	}
-	cs, err := keys.LoadContacts()
-	if err != nil {
-		return err
-	}
-	if _, ok := cs[args[0]]; !ok {
+	errMissing := errors.New("missing")
+	err = keys.UpdateContacts(func(cs keys.Contacts) error {
+		if _, ok := cs[args[0]]; !ok {
+			return errMissing
+		}
+		delete(cs, args[0])
+		return nil
+	})
+	if errors.Is(err, errMissing) {
 		_, err := findContact(args[0])
 		return err
 	}
-	delete(cs, args[0])
-	if err := cs.Save(); err != nil {
+	if err != nil {
 		return err
 	}
 	o.say("Forgot %s. To talk again, pair again.", args[0])
@@ -195,8 +198,7 @@ func cmdConfig(ctx context.Context, o *out, args []string) error {
 				return err
 			}
 		}
-		id.Name = v
-		if err := keys.Save(id); err != nil {
+		if err := keys.UpdateIdentity(func(id *keys.Identity) error { id.Name = v; return nil }); err != nil {
 			return err
 		}
 		o.say("This machine is now called %s. Contacts you pair with from now on will see that name.", v)

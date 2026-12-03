@@ -408,8 +408,17 @@ func (a *Local) drain(ctx context.Context) error {
 					cs = contactsNow()
 				}
 			}
-		} else if errors.Is(err, msg.ErrDowngrade) || errors.Is(err, keys.ErrKEMChanged) {
-			a.warn("refused a mailbox envelope: %v", err)
+		} else if o != nil && (errors.Is(err, msg.ErrDowngrade) || errors.Is(err, keys.ErrKEMChanged)) {
+			// Authentic but refused by policy: keep it aside, never destroy it.
+			w, werr := msg.OpenWithheld(keys.Dir())
+			if werr == nil {
+				_, werr = w.Add(&msg.Record{Dir: "in", Contact: o.From.Name, Via: "mailbox", Classical: !o.PQ, Withheld: err.Error(), Msg: o.Msg})
+			}
+			if werr != nil {
+				a.warn("withheld message %s from %s could not be stored, leaving it in the mailbox: %v", o.Msg.ID, o.From.Name, werr)
+				continue
+			}
+			a.warn("WITHHELD mailbox message %s from %s: %v. It is kept in %s; see `ferry check`", o.Msg.ID, o.From.Name, err, filepath.Join(keys.Dir(), "withheld.jsonl"))
 		}
 		// Junk, strangers and stored messages are all removed.
 		ids = append(ids, e.ID)
