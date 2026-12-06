@@ -228,12 +228,19 @@ func lockPath() string { return filepath.Join(Dir(), ".lock") }
 // read-modify-write cycles of identity.json and contacts.json from
 // different processes (the background agent, `ferry pair`...) never lose
 // each other's changes. It is not reentrant.
+// errNoLock means the lock file cannot be created: the state directory is
+// read-only. Readers then go ahead without the lock; writers fail anyway.
+var errNoLock = errors.New("state directory is read-only")
+
 func withLock(f func() error) error {
 	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return err
 	}
 	fh, err := os.OpenFile(lockPath(), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+			return fmt.Errorf("%w: %v", errNoLock, err)
+		}
 		return err
 	}
 	defer fh.Close()
@@ -312,6 +319,13 @@ func LoadOrCreate() (id *Identity, created bool, err error) {
 		}
 		return nil
 	})
+	if errors.Is(err, errNoLock) {
+		// Read-only state: read without the lock; nothing is written.
+		if id, err = loadRaw(); err == nil {
+			id.upgradeKEM()
+			return id, false, nil
+		}
+	}
 	return id, created, err
 }
 

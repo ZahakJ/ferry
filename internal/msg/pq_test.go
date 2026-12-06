@@ -64,6 +64,7 @@ func TestV2RoundTrip(t *testing.T) {
 
 // An envelope from an older ferry opens, reported classical.
 func TestOldSenderNewRecipient(t *testing.T) {
+	allowClassical(t)
 	a, b := oldID(t, "a"), newID(t, "b")
 	env, err := oldSeal(a, b.Public(), note(t, b.Public(), "from the past"))
 	if err != nil {
@@ -78,6 +79,7 @@ func TestOldSenderNewRecipient(t *testing.T) {
 // To a contact whose ML-KEM key is unknown, ferry seals version 1, which
 // an older ferry opens, and announces its own ML-KEM key alongside.
 func TestNewSenderOldRecipient(t *testing.T) {
+	allowClassical(t)
 	a, b := newID(t, "a"), oldID(t, "b")
 	env, err := Seal(a, b.Public(), note(t, b.Public(), "to the past"))
 	if err != nil {
@@ -97,6 +99,7 @@ func TestNewSenderOldRecipient(t *testing.T) {
 // A current recipient learns the sender's key from a version 1
 // announcement; a forged announcement is ignored.
 func TestV1AnnouncementLearned(t *testing.T) {
+	allowClassical(t)
 	a, b := newID(t, "a"), newID(t, "b")
 	cs := keys.Contacts{"a": {Name: "a", Key: a.Public().Classical()}}
 	env, _ := Seal(a, b.Public().Classical(), note(t, b.Public(), "x"))
@@ -126,6 +129,7 @@ func TestV1AnnouncementLearned(t *testing.T) {
 // is refused; one from before is still read; and one announcing the
 // pinned key (a current ferry that has not learned ours yet) is read.
 func TestMailboxDowngradeRefused(t *testing.T) {
+	allowClassical(t)
 	a, b := newID(t, "a"), newID(t, "b")
 	pin := time.Now().Add(-time.Hour)
 	cs := keys.Contacts{"a": {Name: "a", Key: a.Public(), PQSince: pin}}
@@ -214,6 +218,7 @@ func TestV2TamperEveryField(t *testing.T) {
 
 // Version 1 fields are authenticated as before.
 func TestV1TamperEveryField(t *testing.T) {
+	allowClassical(t)
 	a, b := newID(t, "a"), newID(t, "b")
 	cs := keys.Contacts{"a": {Name: "a", Key: a.Public()}}
 	env, _ := Seal(a, b.Public().Classical(), note(t, b.Public(), "x"))

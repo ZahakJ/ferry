@@ -23,6 +23,7 @@ import (
 	"github.com/ZahakJ/ferry/internal/keys"
 	"github.com/ZahakJ/ferry/internal/msg"
 	"github.com/ZahakJ/ferry/internal/pipe"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/session"
 	"github.com/ZahakJ/ferry/internal/xfer"
 )
@@ -408,11 +409,24 @@ func (a *Local) drain(ctx context.Context) error {
 					cs = contactsNow()
 				}
 			}
-		} else if o != nil && (errors.Is(err, msg.ErrDowngrade) || errors.Is(err, keys.ErrKEMChanged)) {
+		} else if o != nil && (errors.Is(err, msg.ErrDowngrade) || errors.Is(err, keys.ErrKEMChanged) || errors.Is(err, msg.ErrClassical)) {
 			// Authentic but refused by policy: keep it aside, never destroy it.
+			if o.Learn != nil {
+				// A classical envelope's signed key announcement still
+				// teaches us the sender's ML-KEM key, so replies are hybrid.
+				if learned, lerr := keys.LearnKEM(*o.Learn); lerr == nil && learned {
+					a.warn("%s now uses post-quantum key exchange; messages to it will be hybrid-sealed", o.From.Name)
+					cs = contactsNow()
+				}
+			}
 			w, werr := msg.OpenWithheld(keys.Dir())
 			if werr == nil {
 				_, werr = w.Add(&msg.Record{Dir: "in", Contact: o.From.Name, Via: "mailbox", Classical: !o.PQ, Withheld: err.Error(), Msg: o.Msg})
+			}
+			if errors.Is(werr, msg.ErrFull) {
+				a.warn("dropped withheld mailbox message %s from %s: it already has %d withheld messages kept (%v)", o.Msg.ID, o.From.Name, msg.WithheldPerContact, err)
+				ids = append(ids, e.ID)
+				continue
 			}
 			if werr != nil {
 				a.warn("withheld message %s from %s could not be stored, leaving it in the mailbox: %v", o.Msg.ID, o.From.Name, werr)
@@ -496,6 +510,9 @@ func (a *Local) Send(ctx context.Context, req SendRequest) (*SendResult, error) 
 	}
 	via := "direct"
 	pq, err := a.sendDirect(ctx, ep, c, m)
+	if errors.Is(err, policy.ErrClassicalPeer) {
+		return nil, err
+	}
 	if err != nil {
 		via = "mailbox"
 		env, err := msg.Seal(a.id, c.Key, m)

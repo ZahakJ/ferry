@@ -235,3 +235,23 @@ func TestUnlockedUpdatesDoLoseData(t *testing.T) {
 		t.Skip("unlocked writers happened not to collide this time")
 	}
 }
+
+// A read-only state directory can still be read: the lock is skipped.
+func TestReadOnlyStateDir(t *testing.T) {
+	d := home(t)
+	id, _, err := LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(d, 0o700)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	again, _, err := LoadOrCreate()
+	if err != nil || !bytes.Equal(again.Public().KEM, id.Public().KEM) {
+		t.Fatal("read-only state not readable:", err)
+	}
+}

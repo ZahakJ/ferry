@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/ZahakJ/ferry/internal/msg"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"path/filepath"
 	"strings"
 	"time"
@@ -65,9 +66,13 @@ func cmdCheck(ctx context.Context, o *out, args []string) error {
 					len(rs), filepath.Join(keys.Dir(), "withheld.jsonl"), last.Contact, last.Withheld))
 			}
 		}
-		if len(classical) == 0 {
+		report("policy", true, policyLine())
+		switch {
+		case len(classical) == 0:
 			report("post-quantum", true, "every contact uses hybrid X25519 + ML-KEM-768 key exchange")
-		} else {
+		case policy.Strict():
+			report("post-quantum", false, fmt.Sprintf("not yet hybrid, so unreachable under the hybrid-only policy: %s. Each needs an updated ferry; its key is then learned the first time both machines talk live", strings.Join(classical, ", ")))
+		default:
 			report("post-quantum", false, fmt.Sprintf("classical-only until they run an updated ferry: %s", strings.Join(classical, ", ")))
 		}
 	}
@@ -152,4 +157,12 @@ func uniq(s []string) []string {
 		}
 	}
 	return out
+}
+
+// policyLine states the key-exchange policy in force for this command.
+func policyLine() string {
+	if policy.Strict() {
+		return "hybrid-only: every session, pairing and mailbox message uses X25519 + ML-KEM-768; peers without it are refused"
+	}
+	return "classical allowed for this command only (--allow-classical): peers without post-quantum support use X25519 alone"
 }

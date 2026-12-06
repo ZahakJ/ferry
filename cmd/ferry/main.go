@@ -14,6 +14,7 @@ import (
 	"github.com/ZahakJ/ferry/internal/agent"
 	"github.com/ZahakJ/ferry/internal/link"
 	"github.com/ZahakJ/ferry/internal/pair"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/secure"
 	"github.com/ZahakJ/ferry/internal/session"
 	"github.com/ZahakJ/ferry/internal/xfer"
@@ -63,9 +64,18 @@ func run(argv []string) int {
 			jsonMode = true
 			continue
 		}
+		if a == "--allow-classical" || a == "-allow-classical" {
+			// Never stored: it lasts for this one command.
+			policy.SetAllowClassical(true)
+			continue
+		}
 		args = append(args, a)
 	}
 	o := newOut(jsonMode)
+	if policy.AllowClassical() {
+		fmt.Fprintln(os.Stderr, o.red("ferry: "+policy.Warning))
+		o.event("warning", map[string]any{"allow_classical": true, "warning": policy.Warning})
+	}
 	if len(args) == 0 {
 		usage(o)
 		return exitUsage
@@ -192,6 +202,7 @@ func usage(o *out) {
 		fmt.Fprintf(os.Stderr, "  %-30s %s\n", c.name+" "+c.args, o.dim(c.summary))
 	}
 	fmt.Fprintln(os.Stderr, "\nAdd --json to any command for machine-readable output. More: ferry help <command>")
+	fmt.Fprintln(os.Stderr, "ferry is hybrid-only (X25519 + ML-KEM-768). --allow-classical lets one command reach an older ferry; it warns, and is never saved.")
 }
 
 // flagHook, when set, receives each command's flags instead of running it;

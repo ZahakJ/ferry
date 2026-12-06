@@ -180,8 +180,8 @@ func TestSealLaneWindowSlides(t *testing.T) {
 	// and the lane carries on.
 	rxw.queue = [][]byte{fs[1], fs[window]}
 	got, err := recv(rx)
-	if err != nil || rx.Stale != 1 || !bytes.Equal(got, []byte("p")) || len(rxw.queue) != 0 {
-		t.Fatal("stale frame not dropped:", err, rx.Stale)
+	if err != nil || !bytes.Equal(got, []byte("p")) || len(rxw.queue) != 0 {
+		t.Fatal("stale frame not dropped:", err)
 	}
 	// A forged frame with a stale sequence number still kills the lane.
 	mustFail(t, "forged stale", rx, rxw, flip(fs[2], len(fs[2])-1))

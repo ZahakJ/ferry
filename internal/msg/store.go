@@ -3,6 +3,7 @@ package msg
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,14 +30,33 @@ type Record struct {
 // Store is an append-only log of messages, shared safely between
 // processes on one machine with a file lock. Sequence numbers only grow,
 // so "everything after N" is a stable cursor.
-type Store struct{ path string }
+type Store struct {
+	path string
+	// perContact, if set, caps how many records one contact may have.
+	perContact int
+}
+
+// WithheldPerContact caps withheld.jsonl per contact, so a contact (or
+// an older ferry stuck in a loop) cannot fill the disk with messages the
+// policy refuses.
+const WithheldPerContact = 100
+
+// ErrFull means a contact already has the most records a capped log
+// keeps.
+var ErrFull = errors.New("log full for this contact")
 
 // OpenStore opens (or creates) the log in dir.
 func OpenStore(dir string) (*Store, error) { return openStore(dir, "messages.jsonl") }
 
 // OpenWithheld opens the log of authentic messages refused by policy
 // (a downgrade, or a changed post-quantum key), kept for the owner.
-func OpenWithheld(dir string) (*Store, error) { return openStore(dir, "withheld.jsonl") }
+func OpenWithheld(dir string) (*Store, error) {
+	s, err := openStore(dir, "withheld.jsonl")
+	if s != nil {
+		s.perContact = WithheldPerContact
+	}
+	return s, err
+}
 
 func openStore(dir, name string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -104,12 +124,19 @@ func (s *Store) Add(r *Record) (bool, error) {
 			return err
 		}
 		var last int64
+		n := 0
 		for _, x := range all {
 			if x.Msg.ID == r.Msg.ID && x.Dir == r.Dir && x.Contact == r.Contact {
 				*r = x
 				return nil
 			}
 			last = max(last, x.Seq)
+			if x.Contact == r.Contact {
+				n++
+			}
+		}
+		if s.perContact > 0 && n >= s.perContact {
+			return ErrFull
 		}
 		r.Seq = last + 1
 		if r.At.IsZero() {

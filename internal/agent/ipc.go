@@ -23,6 +23,7 @@ import (
 	"github.com/ZahakJ/ferry/internal/link"
 	"github.com/ZahakJ/ferry/internal/msg"
 	"github.com/ZahakJ/ferry/internal/pipe"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/session"
 	"github.com/ZahakJ/ferry/internal/xfer"
 )
@@ -345,6 +346,11 @@ func Running() bool {
 // Open returns the background agent if one is running, else a local one.
 func Open(cfg *session.Config) (API, error) {
 	if Running() {
+		if policy.AllowClassical() {
+			// The background agent keeps the hybrid-only policy; the
+			// escape hatch covers only this process.
+			return nil, errors.New("--allow-classical applies only to this command, but the background agent (`ferry up`) would carry it out under the hybrid-only policy. Stop the agent for a moment, or run `ferry up --allow-classical` in a terminal while you need it")
+		}
 		return &Remote{}, nil
 	}
 	return NewLocal(cfg)

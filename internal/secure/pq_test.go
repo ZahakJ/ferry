@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ZahakJ/ferry/internal/keys"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/rv"
 )
 
@@ -30,6 +31,7 @@ func pinned(keys.Public) (bool, error) { return true, nil }
 // ---- old and new ----
 
 func TestOldInitiatorNewResponder(t *testing.T) {
+	allowClassical(t)
 	a, b := ids(t)
 	x, y := net.Pipe()
 	var cb *Conn
@@ -52,6 +54,7 @@ func TestOldInitiatorNewResponder(t *testing.T) {
 }
 
 func TestNewInitiatorOldResponder(t *testing.T) {
+	allowClassical(t)
 	a, b := ids(t)
 	x, y := net.Pipe()
 	var cb *Conn
@@ -199,12 +202,20 @@ func TestStripOfferFailsClosed(t *testing.T) {
 // Stripping the offer and the initiator's ML-KEM key still fails: the
 // responder's own hello shows its signed key, so the initiator refuses.
 func TestStripOfferAndKeyFailsClosed(t *testing.T) {
-	o := run(t, func(fromIni bool, n int, f []byte) []byte {
+	edit := func(fromIni bool, n int, f []byte) []byte {
 		if fromIni && n == 0 {
 			return editHello(f, stripAll)
 		}
 		return f
-	}, open, open)
+	}
+	// Hybrid-only: the responder sees an old-looking initiator and refuses.
+	o := run(t, edit, open, open)
+	if !errors.Is(o.eb, policy.ErrClassicalPeer) || !o.failedClosed() {
+		t.Fatalf("stripped handshake went through: %v / %v", o.ea, o.eb)
+	}
+	// With classical allowed, the responder's signed key still gives it away.
+	allowClassical(t)
+	o = run(t, edit, open, open)
 	if !errors.Is(o.ea, ErrDowngrade) || !o.failedClosed() {
 		t.Fatalf("stripped handshake went through: %v / %v", o.ea, o.eb)
 	}
@@ -226,8 +237,9 @@ func TestStripReplyFailsClosed(t *testing.T) {
 }
 
 // Stripping everything in both directions looks exactly like two old
-// ferries, so it succeeds — classical, and reported as such — unless
-// either side has pinned the other, in which case it must fail.
+// ferries. Under the hybrid-only policy that fails closed even between
+// unpinned peers. With classical allowed it succeeds (classical, and
+// reported as such) unless either side has pinned the other.
 func TestStripEverything(t *testing.T) {
 	edit := func(fromIni bool, n int, f []byte) []byte {
 		if n == 0 {
@@ -236,6 +248,11 @@ func TestStripEverything(t *testing.T) {
 		return f
 	}
 	o := run(t, edit, open, open)
+	if !o.failedClosed() || !errors.Is(o.eb, policy.ErrClassicalPeer) {
+		t.Fatalf("hybrid-only, unpinned: %v / %v", o.ea, o.eb)
+	}
+	allowClassical(t)
+	o = run(t, edit, open, open)
 	if o.ea != nil || o.eb != nil || o.ca.PQ || o.cb.PQ {
 		t.Fatalf("unpinned: %v %v", o.ea, o.eb)
 	}
@@ -358,6 +375,7 @@ func TestLinkCapability(t *testing.T) {
 			t.Errorf("link capability stripped (from initiator %v): handshake still worked", side)
 		}
 	}
+	allowClassical(t)
 	a, b := ids(t)
 	x, y := net.Pipe()
 	go oldHandshake(y, b, []byte("ctx"), false, func(oldPublic) error { return nil })
