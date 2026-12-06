@@ -34,6 +34,7 @@ import (
 
 	"github.com/ZahakJ/ferry/internal/hybrid"
 	"github.com/ZahakJ/ferry/internal/keys"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/rv"
 )
 
@@ -211,6 +212,13 @@ func (h hello) offers(c string) bool {
 // someone in the middle stripping it. The session is refused.
 var ErrDowngrade = errors.New("post-quantum key exchange missing with a peer known to support it: refusing a classical-only session")
 
+// refusedProto is what a hybrid-only responder answers an initiator that
+// offered only the classical exchange. A ferry from before post-quantum
+// support reports "peer speaks ..., not ferry/1: one side needs updating".
+const refusedProto = "ferry/1 hybrid-only: update this ferry"
+
+var errNoLinkSeal = errors.New("the other side offers post-quantum key exchange but not sealed link data (" + CapLinkAEAD + "): it needs an updated ferry")
+
 // Handshake authenticates a contact session. context binds the session to
 // its carrier (for example both libp2p peer IDs). accept decides whether the
 // peer's long-term key is welcome, and whether this peer must use the
@@ -222,8 +230,9 @@ var ErrDowngrade = errors.New("post-quantum key exchange missing with a peer kno
 // Ed25519 signatures cover the whole transcript: protocol, capabilities,
 // identities, every public value and the ciphertext. With an older peer it
 // falls back to the classical exchange, which the returned Conn reports
-// (PQ false); that fallback is refused when requirePQ is set or the peer
-// itself advertises a signed ML-KEM key.
+// (PQ false); that fallback is refused when requirePQ is set, when the peer
+// itself advertises a signed ML-KEM key, or under the hybrid-only policy
+// (policy.Strict), which also requires sealed link data.
 func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bool,
 	accept func(keys.Public) (requirePQ bool, err error)) (*Conn, keys.Public, error) {
 
@@ -264,7 +273,17 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 	}
 	// A peer that publishes a signed ML-KEM key runs a ferry that speaks
 	// the hybrid exchange, so a classical one with it is a downgrade.
-	requirePQ = requirePQ || theirs.Key.HasKEM()
+	pinned := requirePQ || theirs.Key.HasKEM()
+	// Under the hybrid-only policy every peer must use the hybrid exchange
+	// with sealed link data; only --allow-classical relaxes it.
+	strict := policy.Strict()
+	requirePQ = pinned || strict
+	refuse := func() error {
+		if pinned {
+			return ErrDowngrade
+		}
+		return policy.ErrClassicalPeer
+	}
 
 	var ssKEM []byte
 	pq, link := false, false
@@ -283,6 +302,9 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 				return nil, theirs.Key, err
 			}
 			pq, link = true, theirs.offers(CapLinkAEAD)
+			if strict && !link {
+				return nil, theirs.Key, errNoLinkSeal
+			}
 		case len(theirs.KemCT) != 0 || len(theirs.Caps) != 0:
 			return nil, theirs.Key, errors.New("peer sent a malformed post-quantum reply")
 		}
@@ -305,8 +327,16 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 			pq = true
 		}
 		if !pq && requirePQ {
-			// Refuse before answering, so nothing classical is signed.
-			return nil, theirs.Key, ErrDowngrade
+			// Refuse before answering, so nothing classical is signed. An
+			// older ferry reads this hello, sees a protocol it does not
+			// speak and tells its user that one side needs updating.
+			if b, err := json.Marshal(hello{Proto: refusedProto}); err == nil {
+				rv.WriteFrame(rw, b)
+			}
+			return nil, theirs.Key, refuse()
+		}
+		if strict && !link {
+			return nil, theirs.Key, errNoLinkSeal
 		}
 		b, err := json.Marshal(mine)
 		if err != nil {
@@ -317,7 +347,7 @@ func Handshake(rw io.ReadWriter, me *keys.Identity, context []byte, initiator bo
 		}
 	}
 	if !pq && requirePQ {
-		return nil, theirs.Key, ErrDowngrade
+		return nil, theirs.Key, refuse()
 	}
 	ini, rsp := mine, theirs
 	if !initiator {

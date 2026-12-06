@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ZahakJ/ferry/internal/keys"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/secure"
 )
 
@@ -55,6 +56,9 @@ func Introduce(s *Session, me *keys.Identity) (keys.Public, error) {
 	if string(in.Key.Sign) == string(pub.Sign) {
 		return keys.Public{}, errors.New("that is this machine's own code")
 	}
+	if policy.Strict() && !in.Key.HasKEM() {
+		return keys.Public{}, policy.ErrClassicalPeer
+	}
 	return in.Key, nil
 }
 
@@ -84,6 +88,9 @@ func remember(cs keys.Contacts, name string, k keys.Public) (string, error) {
 			c.PQSince = old.PQSince
 		}
 		delete(cs, old.Name)
+	}
+	if policy.Strict() && !k.HasKEM() {
+		return "", policy.ErrClassicalPeer
 	}
 	n := cs.FreeName(name, k)
 	c.Name = n

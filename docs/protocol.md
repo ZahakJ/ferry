@@ -58,7 +58,10 @@ confirmation, run one ML-KEM-768 exchange inside the sealed channel: the
 joiner sends a fresh encapsulation key, the creator a ciphertext. The
 channel is then rekeyed with `HKDF(ML-KEM secret ‖ old binding, salt =
 sha256-transcript(old transcript, ek, ct), "ferry code v2 …")`. Without the
-agreement (an older ferry) the session stays classical and ferry says so.
+agreement (an older ferry) the code session fails, unless the command was
+run with `--allow-classical`; then it stays classical and ferry says so. A
+hybrid-only creator answers a joiner that did not offer both
+`x25519-mlkem768/1` and `link-aes256gcm/1` with `{"ok":false,"error":...}`.
 
 For pairing, each side then sends `{"key": Public, "sig": …}` where Public
 is `{name, sign (Ed25519), box (X25519), peer (libp2p ID), kem (ML-KEM-768
@@ -92,8 +95,12 @@ An older ferry ignores the new fields and both fall back to the classical
 exchange (`"ferry handshake v1"`, keys from the X25519 secret alone). That
 fallback is refused, before anything is signed, when the peer's hello
 carries a validly signed ML-KEM key or the contact is pinned (its ML-KEM
-key is recorded, from pairing, an earlier session or an envelope); it is
-logged otherwise.
+key is recorded, from pairing, an earlier session or an envelope), and by
+default always: ferry is hybrid-only and also requires
+`link-aes256gcm/1`. A hybrid-only responder answers a classical offer with
+the hello `{"proto":"ferry/1 hybrid-only: update this ferry"}`, which an
+older ferry reports as a protocol it does not speak. Only
+`--allow-classical` permits the fallback, and it is logged.
 4. The dialer sends an **intent**, `{"want": …}`, and the other side
    answers `{"ok":true}` or `{"ok":false,"why":"…"}`.
 
@@ -129,7 +136,9 @@ salt = sha256-transcript(both identities, recipient ML-KEM key, eph, ct),
 "ferry mailbox v2")` and the whole header as additional data. Otherwise it
 is version 1,
 `{"v":1,"k":<sender key id>,"n":<24-byte nonce>,"c":<ciphertext>,"q":{"kem","sig"}}`
-(`q` announces the sender's ML-KEM key; older ferries ignore it), sealed
+(`q` announces the sender's ML-KEM key; older ferries ignore it). By
+default ferry never writes version 1, and a version 1 envelope it receives
+is withheld rather than delivered (its signed `q` is still learned). It is sealed
 with XChaCha20-Poly1305 under
 `HKDF(X25519(sender, recipient), salt = sorted key ids, "ferry mailbox v1")`
 with additional data `"ferry mbox v1\0" + from + "\0" + to`.

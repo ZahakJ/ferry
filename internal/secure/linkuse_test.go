@@ -8,6 +8,7 @@ import (
 
 	"github.com/ZahakJ/ferry/internal/keys"
 	"github.com/ZahakJ/ferry/internal/link"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/secure"
 )
 
@@ -44,10 +45,13 @@ func TestLinkKeysOneShot(t *testing.T) {
 	}
 }
 
-// A peer that offers the hybrid exchange but not link sealing gets a
-// post-quantum session, but no link: file data would travel under DTLS
-// alone while the session reports post-quantum.
+// A peer that offers the hybrid exchange but not link sealing is refused
+// at the handshake (see TestStrictRequiresLinkSealing). With classical
+// allowed it gets a post-quantum session, but still no link: file data
+// would travel under DTLS alone while the session reports post-quantum.
 func TestHybridWithoutLinkSealingRefused(t *testing.T) {
+	policy.SetAllowClassical(true)
+	defer policy.SetAllowClassical(false)
 	restore := secure.SetOffered([]string{secure.CapHybrid})
 	ca, cb := hybridPair(t)
 	restore()

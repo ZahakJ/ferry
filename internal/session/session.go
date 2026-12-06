@@ -17,6 +17,7 @@ import (
 	"github.com/ZahakJ/ferry/internal/keys"
 	"github.com/ZahakJ/ferry/internal/link"
 	"github.com/ZahakJ/ferry/internal/pair"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/rv"
 	"github.com/ZahakJ/ferry/internal/secure"
 )
@@ -84,6 +85,9 @@ type headerReply struct {
 // agreed to it, and says so on standard error if not: a classical code
 // session is never silent.
 func runCode(st io.ReadWriter, code pair.Code, purpose string, binding []byte, joiner, pq, link bool) (*pair.Result, error) {
+	if policy.Strict() && !(pq && link) {
+		return nil, policy.ErrClassicalPeer
+	}
 	if !pq {
 		res, err := pair.Run(st, code, purpose, binding, joiner)
 		if err == nil {
@@ -168,6 +172,14 @@ func Offer(ctx context.Context, cfg *Config, purpose string, onCode func(pair.Co
 		}
 		pq := slices.Contains(h.PQ, secure.CapHybrid)
 		link := pq && slices.Contains(h.PQ, secure.CapLinkAEAD)
+		if policy.Strict() && !link {
+			// No words were tried, so the code is not spent, but the
+			// person who made it should know at once. An older ferry shows
+			// this message to its user.
+			reply(st, headerReply{Error: "the other side is hybrid-only (post-quantum) and your ferry is too old for it: update ferry and try again"})
+			st.Close()
+			return nil, policy.ErrClassicalPeer
+		}
 		r := headerReply{OK: true}
 		if pq {
 			r.PQ = secure.CapHybrid
@@ -265,6 +277,10 @@ func join(ctx context.Context, node *rv.Node, id peer.ID, purpose string, code p
 	}
 	binding := []byte(st.Conn().LocalPeer().String() + "\x00" + st.Conn().RemotePeer().String())
 	pq := hr.PQ == secure.CapHybrid
+	if policy.Strict() && !(pq && hr.Link == secure.CapLinkAEAD) {
+		st.Reset()
+		return nil, policy.ErrClassicalPeer
+	}
 	res, err := runCode(st, code, purpose, binding, true, pq, pq && hr.Link == secure.CapLinkAEAD)
 	if err != nil {
 		st.Reset()
@@ -419,9 +435,18 @@ func (e *Endpoint) Listen(ctx context.Context, known func() keys.Contacts, handl
 			return c.PQ(), nil
 		})
 		if err != nil {
-			st.Reset()
+			if errors.Is(err, policy.ErrClassicalPeer) {
+				// Close, not Reset, so the refusal hello reaches the older
+				// ferry and it can tell its user to update.
+				st.Close()
+			} else {
+				st.Reset()
+			}
 			if e.OnReject != nil {
 				e.OnReject(st.Conn().RemotePeer().String(), err)
+			}
+			if who.Name != "" && (errors.Is(err, policy.ErrClassicalPeer) || errors.Is(err, secure.ErrDowngrade)) {
+				e.notice("refused a session from %s: %v", who.Name, err)
 			}
 			return
 		}

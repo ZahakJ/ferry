@@ -9,6 +9,7 @@ import (
 
 	"github.com/ZahakJ/ferry/internal/keys"
 	"github.com/ZahakJ/ferry/internal/pair"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/session"
 )
 
@@ -96,20 +97,24 @@ func cmdContacts(ctx context.Context, o *out, args []string) error {
 	var list []map[string]any
 	for _, n := range cs.Names() {
 		c := cs[n]
-		list = append(list, map[string]any{"name": n, "id": c.Key.ID(), "paired": c.Paired, "pq": c.PQ()})
+		list = append(list, map[string]any{"name": n, "id": c.Key.ID(), "paired": c.Paired, "pq": c.PQ(), "reachable": c.PQ() || policy.AllowClassical()})
 	}
 	if o.json {
-		o.event("contacts", map[string]any{"contacts": list})
+		o.event("contacts", map[string]any{"contacts": list, "policy": policyLine(), "strict": policy.Strict()})
 		return nil
 	}
 	if len(cs) == 0 {
 		o.say("No contacts yet. Pair with someone: ferry pair")
 		return nil
 	}
+	o.result("%s", o.dim("policy: "+policyLine()))
 	for _, n := range cs.Names() {
 		c := cs[n]
 		kx := "post-quantum"
-		if !c.PQ() {
+		switch {
+		case !c.PQ() && policy.Strict():
+			kx = o.red("not yet hybrid: unreachable until it runs an updated ferry and talks live once")
+		case !c.PQ():
 			kx = o.red("classical only")
 		}
 		o.result("%-16s %s  paired %s  %s", n, o.dim(c.Key.ID()), c.Paired.Local().Format("2006-01-02"), kx)

@@ -89,16 +89,38 @@ the sender's keys does not open them; a theft of the recipient's keys
 does, since a mailbox cannot have recipient forward secrecy. ferry
 delivers live whenever both sides are online.
 
-Contacts running an older ferry get the classical exchange, and ferry
-says so (`ferry contacts`, `ferry check`, the log). Once a contact has been
-seen with post-quantum support, classical sessions and envelopes with it
-are refused.
+ferry is hybrid-only. Every contact session, code session (`ferry pair`,
+`ferry send` by code) and pairing must use X25519 together with ML-KEM-768,
+with sealed link data, and every mailbox envelope ferry writes is version
+2. A peer that offers only the classical exchange is refused, with a
+message that the other side needs an updated ferry; a classical (version 1)
+envelope that arrives is not delivered but kept in `withheld.jsonl` and
+reported. `ferry contacts` and `ferry check` state the policy and name
+every contact whose post-quantum key is not known yet, since those cannot
+be reached.
+
+A contact paired while its machine ran an older ferry does not need to be
+paired again. Once that machine runs a current ferry, the first live
+session between the two (both online: a `ferry send`, `ferry get --from`,
+or a message while both run `ferry up`) is hybrid, and each side learns
+and pins the other's signed ML-KEM key. The mailbox alone cannot do this
+between two hybrid-only machines, since neither may send the other a
+classical envelope; they need that one live session.
+
+The one way to talk to an older ferry is the `--allow-classical` flag,
+given before a single foreground command (`ferry --allow-classical send
+...`). It is never stored, it prints a warning every time, the long-running
+commands (`ferry up`, `ferry mcp`) refuse it, and it does not reach a
+running background agent (the command refuses rather than pass it on). With it, the older behavior applies: contacts not yet
+pinned may use the classical exchange and version 1 envelopes, and ferry
+says so each time.
 
 File and pipe data travel over WebRTC DTLS 1.2, whose ECDHE is classical.
 When both sides agree in the hybrid handshake (`link-aes256gcm/1`), every
 data-channel message is also sealed with AES-256-GCM under keys from that
-handshake, so a recorded transfer is as safe as the handshake. With an
-older peer that layer is off and the session is reported as classical.
+handshake, so a recorded transfer is as safe as the handshake. The
+layer is required; only with `--allow-classical` and an older peer is it
+off, and that session is reported as classical.
 
 Still classical: CPace and the Ed25519 signatures authenticate
 classically, which matters only to an attacker with a quantum computer at
@@ -107,30 +129,31 @@ the time of the session; and the libp2p connection to the rendezvous
 who records that connection and later breaks X25519 learns who talked to
 the rendezvous and when, not what was said.
 
-Limits of the upgrade, stated plainly:
+Limits, stated plainly:
 
-- Until two contacts have pinned each other, the choice of the hybrid
-  exchange is not protected. An active attacker on the path can strip the
-  offer and both sides fall back to the classical exchange, as they would
-  with an older peer. ferry reports such a session as classical, but does
-  not refuse it. The same holds for every code session (`ferry pair`,
-  `ferry send --code`): there is no earlier key to pin, so an active
-  attacker can force them to classical. Pinning is what closes this, and
-  it happens the first time a contact is seen with post-quantum support.
-- The `q` field in classical envelopes and the rule that accepts classical
-  envelopes written before the pin are policy, not cryptography. A
-  classical envelope that announces the pinned key is accepted, so an
-  attacker who can break X25519 and also holds an old signed envelope can
-  replay its announcement. The rendezvous holds envelopes and can delay or
-  withhold the ones that would pin a contact, which delays pinning.
+- Stripping. Under the default hybrid-only policy an attacker on the path
+  cannot force a classical session or code session: a missing offer is
+  refused, pinned or not. With `--allow-classical`, the older limits come
+  back for that command: until two contacts have pinned each other, an
+  active attacker can strip the hybrid offer and both sides fall back to
+  the classical exchange (reported, not refused), and every code session
+  can be forced to classical the same way.
+- With `--allow-classical`, the `q` field in classical envelopes and the
+  rule that accepts classical envelopes written before the pin are policy,
+  not cryptography: an attacker who can break X25519 and holds an old
+  signed envelope can replay its announcement. Under the default policy no
+  classical envelope is delivered. The rendezvous holds envelopes and can
+  delay or withhold them in either case.
 - Upgrading is one-way per contact pair. An older ferry cannot read v2
   envelopes and throws them away, and when it rewrites its contacts file
   it drops the pins. Once a machine has run this ferry, go back to an
   older one only after forgetting and re-pairing its contacts.
-- Authentic messages that the policy refuses (a classical envelope from a
-  pinned contact, or one under a different post-quantum key) are not
-  delivered and not destroyed: ferry keeps them in `withheld.jsonl` and
-  reports them in `ferry check` and the log.
+- Authentic messages that the policy refuses (a classical envelope, or one
+  under a different post-quantum key) are not delivered and not destroyed:
+  ferry keeps up to 100 per contact in `withheld.jsonl` and reports them in
+  `ferry check` and the log. Beyond that, further ones stay in the mailbox
+  (which expires them) until `ferry withheld --clear` or `--release` makes
+  room.
 
 ### What ferry relies on
 

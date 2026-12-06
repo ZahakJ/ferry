@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/ZahakJ/ferry/internal/msg"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"path/filepath"
 	"strings"
 	"time"
@@ -61,13 +62,17 @@ func cmdCheck(ctx context.Context, o *out, args []string) error {
 		if w, err := msg.OpenWithheld(keys.Dir()); err == nil {
 			if rs, _ := w.Since(0, "", ""); len(rs) > 0 {
 				last := rs[len(rs)-1]
-				report("withheld", false, fmt.Sprintf("%d authentic message(s) refused by post-quantum policy, kept in %s; latest from %s: %s",
+				report("withheld", false, fmt.Sprintf("%d authentic message(s) refused by post-quantum policy, kept in %s (see `ferry withheld`); latest from %s: %s",
 					len(rs), filepath.Join(keys.Dir(), "withheld.jsonl"), last.Contact, last.Withheld))
 			}
 		}
-		if len(classical) == 0 {
+		report("policy", true, policyLine())
+		switch {
+		case len(classical) == 0:
 			report("post-quantum", true, "every contact uses hybrid X25519 + ML-KEM-768 key exchange")
-		} else {
+		case policy.Strict():
+			report("post-quantum", false, fmt.Sprintf("not yet hybrid, so unreachable under the hybrid-only policy: %s. Each needs an updated ferry; its key is then learned the first time both machines talk live", strings.Join(classical, ", ")))
+		default:
 			report("post-quantum", false, fmt.Sprintf("classical-only until they run an updated ferry: %s", strings.Join(classical, ", ")))
 		}
 	}
@@ -152,4 +157,73 @@ func uniq(s []string) []string {
 		}
 	}
 	return out
+}
+
+// policyLine states the key-exchange policy in force for this command.
+func policyLine() string {
+	if policy.Strict() {
+		return "hybrid-only: every session, pairing and mailbox message uses X25519 + ML-KEM-768; peers without it are refused"
+	}
+	return "classical allowed for this command only (--allow-classical): peers without post-quantum support use X25519 alone"
+}
+
+// cmdWithheld lists authentic messages the post-quantum policy refused,
+// and lets the owner clear a contact's or deliver them to the inbox.
+func cmdWithheld(ctx context.Context, o *out, args []string) error {
+	fs := flag.NewFlagSet("withheld", flag.ContinueOnError)
+	clear := fs.String("clear", "", "delete every withheld message from this contact")
+	release := fs.String("release", "", "move every withheld message from this contact into the inbox")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	w, err := msg.OpenWithheld(keys.Dir())
+	if err != nil {
+		return err
+	}
+	switch {
+	case *clear != "" && *release != "":
+		return usagef("use --clear or --release, not both")
+	case *clear != "":
+		rs, err := w.Take(*clear)
+		if err != nil {
+			return err
+		}
+		o.say("Deleted %d withheld message(s) from %s.", len(rs), *clear)
+		o.event("withheld_cleared", map[string]any{"contact": *clear, "count": len(rs)})
+		return nil
+	case *release != "":
+		st, err := msg.OpenStore(keys.Dir())
+		if err != nil {
+			return err
+		}
+		rs, err := w.Take(*release)
+		if err != nil {
+			return err
+		}
+		for _, r := range rs {
+			r.Seq, r.Withheld = 0, ""
+			if _, err := st.Add(&r); err != nil {
+				return err
+			}
+		}
+		o.say("%s moved %d withheld message(s) from %s into the inbox. They were refused because they were not sealed with post-quantum key exchange (or used an unexpected key); treat their privacy accordingly.", o.red("!"), len(rs), *release)
+		o.event("withheld_released", map[string]any{"contact": *release, "count": len(rs)})
+		return nil
+	}
+	rs, err := w.Since(0, "", "")
+	if err != nil {
+		return err
+	}
+	if len(rs) == 0 {
+		o.say("No withheld messages.")
+		return nil
+	}
+	for _, r := range rs {
+		if !o.json {
+			o.result("%s", o.dim("withheld: "+r.Withheld))
+		}
+		printRecord(o, r)
+	}
+	o.say("Clear with `ferry withheld --clear <contact>`, or deliver with `ferry withheld --release <contact>`.")
+	return nil
 }

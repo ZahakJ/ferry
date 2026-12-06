@@ -14,6 +14,7 @@ import (
 
 	"github.com/ZahakJ/ferry/internal/hybrid"
 	"github.com/ZahakJ/ferry/internal/keys"
+	"github.com/ZahakJ/ferry/internal/policy"
 )
 
 // Mailbox envelopes wait at the rendezvous, which cannot read them, until
@@ -105,6 +106,9 @@ func Seal(id *keys.Identity, to keys.Public, m *Message) ([]byte, error) {
 			ss, ct := ek.Encapsulate()
 			return ss, ct, nil
 		}, nonce)
+	}
+	if policy.Strict() {
+		return nil, policy.ErrNotHybrid
 	}
 	return sealV1(id, to, plain)
 }
@@ -200,6 +204,10 @@ var ErrNotForUs = errors.New("envelope is not from a known contact")
 // pinned to post-quantum envelopes, written after the pin.
 var ErrDowngrade = errors.New("classical-only envelope from a contact known to support post-quantum envelopes: refused")
 
+// ErrClassical means a classical-only (version 1) envelope arrived while
+// the hybrid-only policy is in force: it is authentic but withheld.
+var ErrClassical = errors.New("classical-only (version 1) envelope: withheld, this ferry is hybrid-only; the sender needs an updated ferry")
+
 // Opened is a verified envelope.
 type Opened struct {
 	Msg  *Message
@@ -274,6 +282,15 @@ func openV1(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 		if p.VerifyKEM() == nil && p.HasKEM() {
 			ann = &p
 		}
+	}
+	if policy.Strict() {
+		// Hybrid-only: no classical envelope is delivered, pinned contact
+		// or not. It is authentic, so it is returned to be kept aside, and
+		// its signed key announcement can still be learned.
+		if !from.PQ() {
+			o.Learn = ann
+		}
+		return o, ErrClassical
 	}
 	if from.PQ() {
 		// A sender that announces the key we pinned runs a post-quantum

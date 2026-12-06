@@ -14,6 +14,7 @@ import (
 	"github.com/ZahakJ/ferry/internal/agent"
 	"github.com/ZahakJ/ferry/internal/link"
 	"github.com/ZahakJ/ferry/internal/pair"
+	"github.com/ZahakJ/ferry/internal/policy"
 	"github.com/ZahakJ/ferry/internal/secure"
 	"github.com/ZahakJ/ferry/internal/session"
 	"github.com/ZahakJ/ferry/internal/xfer"
@@ -45,11 +46,15 @@ func init() {
 		{"mcp", "", "serve ferry as MCP tools on stdio (for Claude Code and other agents)", cmdMCP},
 		{"contacts", "", "list paired contacts", cmdContacts},
 		{"forget", "<contact>", "remove a contact", cmdForget},
+		{"withheld", "[--clear contact] [--release contact]", "list messages refused by the post-quantum policy; clear or deliver a contact's", cmdWithheld},
 		{"config", "[key [value]]", "show or change settings", cmdConfig},
 		{"version", "", "print the version", cmdVersion},
 		{"help", "[topic] [--llm]", "show help", cmdHelp},
 	}
 }
+
+// longRunning commands serve many requests and never take --allow-classical.
+var longRunning = map[string]bool{"up": true, "mcp": true}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -58,14 +63,29 @@ func main() {
 func run(argv []string) int {
 	jsonMode := false
 	var args []string
+	sawCommand := false
 	for _, a := range argv {
 		if a == "--json" || a == "-json" {
 			jsonMode = true
 			continue
 		}
+		if !sawCommand && (a == "--allow-classical" || a == "-allow-classical") {
+			// Only before the subcommand, so a message text or file name
+			// spelled the same is never taken for it. Never stored: it
+			// lasts for this one command.
+			policy.SetAllowClassical(true)
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			sawCommand = true
+		}
 		args = append(args, a)
 	}
 	o := newOut(jsonMode)
+	if policy.AllowClassical() {
+		fmt.Fprintln(os.Stderr, o.red("ferry: "+policy.Warning))
+		o.event("warning", map[string]any{"allow_classical": true, "warning": policy.Warning})
+	}
 	if len(args) == 0 {
 		usage(o)
 		return exitUsage
@@ -89,6 +109,10 @@ func run(argv []string) int {
 			o.say("Did you mean `ferry %s`?", s)
 		}
 		o.say("Run `ferry help` to see them all.")
+		return exitUsage
+	}
+	if policy.AllowClassical() && longRunning[name] {
+		o.say("%s --allow-classical covers one foreground command only; `ferry %s` runs for a long time and serves other commands, so it stays hybrid-only.", o.red("ferry:"), name)
 		return exitUsage
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -192,6 +216,7 @@ func usage(o *out) {
 		fmt.Fprintf(os.Stderr, "  %-30s %s\n", c.name+" "+c.args, o.dim(c.summary))
 	}
 	fmt.Fprintln(os.Stderr, "\nAdd --json to any command for machine-readable output. More: ferry help <command>")
+	fmt.Fprintln(os.Stderr, "ferry is hybrid-only (X25519 + ML-KEM-768). `ferry --allow-classical <command>` lets one foreground command reach an older ferry; it warns, and is never saved.")
 }
 
 // flagHook, when set, receives each command's flags instead of running it;

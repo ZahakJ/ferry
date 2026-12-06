@@ -73,14 +73,11 @@ type sealedRW struct {
 
 	rmu  sync.Mutex
 	recv cipher.AEAD
-	// Stale counts authentic lane frames dropped for being older than
-	// the window.
-	Stale uint64
-	next  uint64 // ordered: the next sequence expected
-	top   uint64 // unordered: highest sequence seen + 1 (0: none yet)
-	seen  []uint64
-	rbuf  []byte
-	dead  error
+	next uint64 // ordered: the next sequence expected
+	top  uint64 // unordered: highest sequence seen + 1 (0: none yet)
+	seen []uint64
+	rbuf []byte
+	dead error
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -189,8 +186,7 @@ func (s *sealedRW) ReadDataChannel(p []byte) (int, bool, error) {
 			s.accept(seq)
 			return len(out), false, nil
 		case seqStale:
-			s.Stale++
-			continue
+			continue // authentic but too late: dropped
 		default:
 			return s.fail()
 		}
