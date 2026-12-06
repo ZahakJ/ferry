@@ -152,6 +152,37 @@ func (s *Store) Add(r *Record) (bool, error) {
 	return added, err
 }
 
+// Take removes and returns every record of contact.
+func (s *Store) Take(contact string) ([]Record, error) {
+	var taken []Record
+	err := s.locked(true, func(fh *os.File) error {
+		all, err := readAll(fh)
+		if err != nil {
+			return err
+		}
+		var keep []byte
+		for _, x := range all {
+			if x.Contact == contact {
+				taken = append(taken, x)
+				continue
+			}
+			b, _ := json.Marshal(x)
+			keep = append(append(keep, b...), '\n')
+		}
+		if len(taken) == 0 {
+			return nil
+		}
+		if err := fh.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := fh.Write(keep); err != nil {
+			return err
+		}
+		return fh.Sync()
+	})
+	return taken, err
+}
+
 // Since returns records after seq, optionally only for one contact and
 // one direction ("" for any).
 func (s *Store) Since(seq int64, contact, dir string) ([]Record, error) {

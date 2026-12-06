@@ -349,7 +349,7 @@ func Open(cfg *session.Config) (API, error) {
 		if policy.AllowClassical() {
 			// The background agent keeps the hybrid-only policy; the
 			// escape hatch covers only this process.
-			return nil, errors.New("--allow-classical applies only to this command, but the background agent (`ferry up`) would carry it out under the hybrid-only policy. Stop the agent for a moment, or run `ferry up --allow-classical` in a terminal while you need it")
+			return nil, errors.New("--allow-classical covers only one foreground command, and the background agent (`ferry up`) is running: it would carry this out under the hybrid-only policy. Stop the agent, run this one command with --allow-classical, then start the agent again")
 		}
 		return &Remote{}, nil
 	}

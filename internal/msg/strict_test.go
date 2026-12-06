@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/ZahakJ/ferry/internal/keys"
 	"github.com/ZahakJ/ferry/internal/policy"
@@ -80,5 +81,39 @@ func TestWithheldCap(t *testing.T) {
 	}
 	if _, err := w.Add(&Record{Dir: "in", Contact: "b", Msg: &Message{ID: "x"}}); err != nil {
 		t.Fatal("cap is per contact:", err)
+	}
+}
+
+// A pinned contact's classical envelope is withheld under the policy too,
+// even the kinds the pre-strict rules accepted: one announcing the pinned
+// key, and one written before the pin.
+func TestStrictWithholdsV1FromPinnedContact(t *testing.T) {
+	a, b := newID(t, "a"), newID(t, "b")
+	env := mustSealV1(t, a, b) // announces a's pinned key
+	for _, since := range []time.Time{time.Now().Add(-time.Hour), time.Now().Add(time.Hour)} {
+		cs := keys.Contacts{"a": {Name: "a", Key: a.Public(), PQSince: since}}
+		o, err := Open(b, cs, env)
+		if !errors.Is(err, ErrClassical) || o == nil {
+			t.Fatalf("classical envelope from a pinned contact delivered (pin %v): %v", since, err)
+		}
+	}
+}
+
+// Take removes one contact's records and keeps the rest.
+func TestWithheldTake(t *testing.T) {
+	w, _ := OpenWithheld(t.TempDir())
+	for i, c := range []string{"a", "b", "a"} {
+		w.Add(&Record{Dir: "in", Contact: c, Msg: &Message{ID: fmt.Sprint(i)}})
+	}
+	rs, err := w.Take("a")
+	if err != nil || len(rs) != 2 {
+		t.Fatal(len(rs), err)
+	}
+	left, _ := w.Since(0, "", "")
+	if len(left) != 1 || left[0].Contact != "b" {
+		t.Fatal("wrong records kept", left)
+	}
+	if _, err := w.Add(&Record{Dir: "in", Contact: "a", Msg: &Message{ID: "z"}}); err != nil {
+		t.Fatal(err)
 	}
 }

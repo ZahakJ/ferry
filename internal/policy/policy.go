@@ -3,8 +3,9 @@
 // ferry is hybrid-only: every contact session, code session, pairing and
 // mailbox envelope uses X25519 together with ML-KEM-768, and a peer that
 // cannot do that is refused. The one exception is an explicit escape hatch
-// for talking to an older ferry: the --allow-classical flag on a single
-// command. It is never stored anywhere, and every use warns loudly.
+// for talking to an older ferry: the --allow-classical flag before a
+// single foreground command (`ferry --allow-classical send ...`); long-running
+// commands (`up`, `mcp`) refuse it. It is never stored anywhere, and every use warns loudly.
 package policy
 
 import (
@@ -27,7 +28,7 @@ func Strict() bool { return !AllowClassical() }
 
 // ErrClassicalPeer means the other side offered only the classical
 // exchange. It is refused under the hybrid-only policy.
-var ErrClassicalPeer = errors.New("the other side runs an older ferry without post-quantum (hybrid X25519 + ML-KEM-768) key exchange: it needs an updated ferry. This ferry is hybrid-only; to talk to it classically anyway, run this one command with --allow-classical")
+var ErrClassicalPeer = errors.New("the other side runs an older ferry without post-quantum (hybrid X25519 + ML-KEM-768) key exchange: it needs an updated ferry. This ferry is hybrid-only; to talk to it classically anyway, run this one command as `ferry --allow-classical <command>`")
 
 // ErrNotHybrid means a contact's post-quantum key is not known yet, so
 // nothing can be sealed to it under the hybrid-only policy.

@@ -283,6 +283,15 @@ func openV1(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 			ann = &p
 		}
 	}
+	if policy.Strict() {
+		// Hybrid-only: no classical envelope is delivered, pinned contact
+		// or not. It is authentic, so it is returned to be kept aside, and
+		// its signed key announcement can still be learned.
+		if !from.PQ() {
+			o.Learn = ann
+		}
+		return o, ErrClassical
+	}
 	if from.PQ() {
 		// A sender that announces the key we pinned runs a post-quantum
 		// ferry that has not learned our key yet; anything else written
@@ -295,11 +304,6 @@ func openV1(id *keys.Identity, contacts keys.Contacts, data []byte) (*Opened, er
 		return o, nil
 	}
 	o.Learn = ann
-	if policy.Strict() {
-		// Authentic, but classical: kept aside, not delivered. Its signed
-		// key announcement is still learned, so replies can be hybrid.
-		return o, ErrClassical
-	}
 	return o, nil
 }
 

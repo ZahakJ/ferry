@@ -424,8 +424,9 @@ func (a *Local) drain(ctx context.Context) error {
 				_, werr = w.Add(&msg.Record{Dir: "in", Contact: o.From.Name, Via: "mailbox", Classical: !o.PQ, Withheld: err.Error(), Msg: o.Msg})
 			}
 			if errors.Is(werr, msg.ErrFull) {
-				a.warn("dropped withheld mailbox message %s from %s: it already has %d withheld messages kept (%v)", o.Msg.ID, o.From.Name, msg.WithheldPerContact, err)
-				ids = append(ids, e.ID)
+				// Not destroyed: it stays in the mailbox (which expires it
+				// in time) until the owner clears or releases the log.
+				a.warn("withheld mailbox message %s from %s left in the mailbox: %d withheld messages from it are already kept; see `ferry withheld` (%v)", o.Msg.ID, o.From.Name, msg.WithheldPerContact, err)
 				continue
 			}
 			if werr != nil {

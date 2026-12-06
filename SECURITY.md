@@ -107,10 +107,11 @@ and pins the other's signed ML-KEM key. The mailbox alone cannot do this
 between two hybrid-only machines, since neither may send the other a
 classical envelope; they need that one live session.
 
-The one way to talk to an older ferry is the `--allow-classical` flag on a
-single command. It is never stored, it prints a warning every time, and
-it does not reach a running background agent (the command refuses rather
-than pass it on). With it, the older behavior applies: contacts not yet
+The one way to talk to an older ferry is the `--allow-classical` flag,
+given before a single foreground command (`ferry --allow-classical send
+...`). It is never stored, it prints a warning every time, the long-running
+commands (`ferry up`, `ferry mcp`) refuse it, and it does not reach a
+running background agent (the command refuses rather than pass it on). With it, the older behavior applies: contacts not yet
 pinned may use the classical exchange and version 1 envelopes, and ferry
 says so each time.
 
@@ -150,8 +151,9 @@ Limits, stated plainly:
 - Authentic messages that the policy refuses (a classical envelope, or one
   under a different post-quantum key) are not delivered and not destroyed:
   ferry keeps up to 100 per contact in `withheld.jsonl` and reports them in
-  `ferry check` and the log. Beyond that, further ones are dropped with a
-  warning.
+  `ferry check` and the log. Beyond that, further ones stay in the mailbox
+  (which expires them) until `ferry withheld --clear` or `--release` makes
+  room.
 
 ### What ferry relies on
 
